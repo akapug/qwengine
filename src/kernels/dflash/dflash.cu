@@ -129,13 +129,11 @@ __global__ void dflash_rmsnorm_bf16_kernel(const __nv_bfloat16* __restrict__ x,
 // ---------------------------------------------------------------------------
 // 3. Context KV ring write: K plain head RMSNorm + NeoX 1D RoPE + V copy
 
-__global__ void dflash_context_kv_write_kernel(const __nv_bfloat16* __restrict__ kv_raw,
-                                               const __nv_bfloat16* __restrict__ k_norm_w,
-                                               const std::int32_t* __restrict__ pos0_dev,
-                                               const std::int32_t* __restrict__ valid_count_dev,
-                                               std::int32_t pos0_host, std::int32_t ring_mask,
-                                               float eps, __nv_bfloat16* __restrict__ k_ring,
-                                               __nv_bfloat16* __restrict__ v_ring) {
+__device__ __forceinline__ void dflash_kv_write_block(
+    const __nv_bfloat16* __restrict__ kv_raw, const __nv_bfloat16* __restrict__ k_norm_w,
+    const std::int32_t* __restrict__ pos0_dev, const std::int32_t* __restrict__ valid_count_dev,
+    std::int32_t pos0_host, std::int32_t ring_mask, float eps, __nv_bfloat16* __restrict__ k_ring,
+    __nv_bfloat16* __restrict__ v_ring) {
     const int t = static_cast<int>(blockIdx.x);
     if (valid_count_dev && t >= *valid_count_dev) return;
 
@@ -146,7 +144,7 @@ __global__ void dflash_context_kv_write_kernel(const __nv_bfloat16* __restrict__
 
     const __nv_bfloat16* row = kv_raw + static_cast<std::int64_t>(t) * (2 * kDflashKvDim);
     if (head >= kDflashKvHeads) {
-        const int vh          = head - kDflashKvHeads;
+        const int vh             = head - kDflashKvHeads;
         const __nv_bfloat16* src = row + kDflashKvDim + vh * kDflashHeadDim;
         __nv_bfloat16* dst       = v_ring + static_cast<std::int64_t>(slot) * kDflashKvDim +
                              vh * kDflashHeadDim;
@@ -176,6 +174,28 @@ __global__ void dflash_context_kv_write_kernel(const __nv_bfloat16* __restrict__
                          head * kDflashHeadDim;
     dst[tid]      = __float2bfloat16(n0 * c - n1 * s);
     dst[tid + 64] = __float2bfloat16(n1 * c + n0 * s);
+}
+
+__global__ void dflash_context_kv_write_kernel(const __nv_bfloat16* __restrict__ kv_raw,
+                                               const __nv_bfloat16* __restrict__ k_norm_w,
+                                               const std::int32_t* __restrict__ pos0_dev,
+                                               const std::int32_t* __restrict__ valid_count_dev,
+                                               std::int32_t pos0_host, std::int32_t ring_mask,
+                                               float eps, __nv_bfloat16* __restrict__ k_ring,
+                                               __nv_bfloat16* __restrict__ v_ring) {
+    dflash_kv_write_block(kv_raw, k_norm_w, pos0_dev, valid_count_dev, pos0_host, ring_mask, eps,
+                          k_ring, v_ring);
+}
+
+__global__ void dflash_context_kv_write_all_kernel(
+    const __nv_bfloat16* __restrict__ kv_raw_all, DFlashKvWriteAllTargets targets,
+    const std::int32_t* __restrict__ pos0_dev, const std::int32_t* __restrict__ valid_count_dev,
+    std::int32_t T, std::int32_t pos0_host, std::int32_t ring_mask, float eps) {
+    const int layer = static_cast<int>(blockIdx.z);
+    const __nv_bfloat16* kv_raw =
+        kv_raw_all + static_cast<std::int64_t>(layer) * T * (2 * kDflashKvDim);
+    dflash_kv_write_block(kv_raw, targets.k_norm_w[layer], pos0_dev, valid_count_dev, pos0_host,
+                          ring_mask, eps, targets.k_ring[layer], targets.v_ring[layer]);
 }
 
 // ---------------------------------------------------------------------------
@@ -1124,6 +1144,22 @@ void dflash_context_kv_write(const __nv_bfloat16* kv_raw, const __nv_bfloat16* k
     }
     dflash_context_kv_write_kernel<<<dim3(unsigned(T), 2 * kDflashKvHeads), 64, 0, stream>>>(
         kv_raw, k_norm_w, pos0_dev, valid_count_dev, pos0_host, ring_cap - 1, eps, k_ring, v_ring);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void dflash_context_kv_write_all(const __nv_bfloat16* kv_raw_all,
+                                 const DFlashKvWriteAllTargets& targets,
+                                 const std::int32_t* pos0_dev, const std::int32_t* valid_count_dev,
+                                 std::int32_t T, std::int32_t pos0_host, std::int32_t ring_cap,
+                                 float eps, cudaStream_t stream) {
+    if (T <= 0) return;
+    if ((ring_cap & (ring_cap - 1)) != 0) {
+        throw std::invalid_argument("dflash_context_kv_write_all: ring_cap must be power of 2");
+    }
+    dflash_context_kv_write_all_kernel<<<dim3(unsigned(T), 2 * kDflashKvHeads, kDflashLayers), 64,
+                                         0, stream>>>(kv_raw_all, targets, pos0_dev,
+                                                      valid_count_dev, T, pos0_host, ring_cap - 1,
+                                                      eps);
     CUDA_CHECK(cudaGetLastError());
 }
 

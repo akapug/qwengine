@@ -247,6 +247,15 @@ void StepRunner::enqueue_step(int32_t T, cudaStream_t s, bool draft) {
     }
     fwd.embed(io, s);
     fwd.all_layers(io, s);
+    // All 5 DFlash2 target hidden taps are finalized before final_mixer/lm_head. Overlap fc +
+    // rmsnorm + 5x kv_proj on bg_stream behind final_mixer + lm_head + speculative_accept (zero
+    // extra VRAM, disjoint bg_stream linear_ws slice, CUDA-graph capturable).
+    const bool overlap_df_ctx =
+        dflash_ && !rt_.options().dense_bf16 && T <= dims::kMaxGraphWidth;
+    const cudaStream_t df_bg = overlap_df_ctx ? fwd.fork_background(s) : nullptr;
+    if (df_bg) {
+        fwd.dflash_context_proj(T, df_bg);
+    }
     fwd.final_mixer(rt_.weights().mixer(), ws.X, T, ws.mix, s);
     fwd.lm_head(ws.mix, T, ws.logits, s);
     if (logit_diagnostics_) step_logit_gaps(ws.logits, T, out_dev_, s);
@@ -283,16 +292,27 @@ void StepRunner::enqueue_step(int32_t T, cudaStream_t s, bool draft) {
         }
         // Defer GDN state folding into the next step's gdn_conv/gdn_recurrent kernels in-register
         // (using double-buffered 8-column record banks, zero extra HBM pass); only ple_fold runs
-        // on bg_stream.
+        // here (on s while df_bg finishes, or on bg_stream when MTP drafts).
         for (int32_t p = 0; p < st.num_loop_passes(); ++p) {
             step_record_gdn_pending(out_dev_, st.gdn_records(p).pending, s);
         }
-        const bool overlap_fold = draft || dflash_;
-        const cudaStream_t bg   = overlap_fold ? fwd.fork_background(s) : nullptr;
-        k::ple_fold(st.ple_conv_state(), ws.c_record, &out_dev_->licensed_count, T, bg ? bg : s);
+        if (df_bg) {
+            k::ple_fold(st.ple_conv_state(), ws.c_record, &out_dev_->licensed_count, T, s);
+        } else {
+            const bool overlap_fold = draft || dflash_;
+            const cudaStream_t bg   = overlap_fold ? fwd.fork_background(s) : nullptr;
+            k::ple_fold(st.ple_conv_state(), ws.c_record, &out_dev_->licensed_count, T, bg ? bg : s);
+        }
     }
     if (dflash_) {
-        fwd.dflash_context_materialize(T, &in_dev_->positions[0], &out_dev_->licensed_count, 0, s);
+        if (df_bg) {
+            fwd.join_background(s);
+            fwd.dflash_context_kv_write_all(T, &in_dev_->positions[0], &out_dev_->licensed_count, 0,
+                                            s);
+        } else {
+            fwd.dflash_context_materialize(T, &in_dev_->positions[0], &out_dev_->licensed_count, 0,
+                                           s);
+        }
         if (draft) {
             fwd.dflash_draft_block(&out_dev_->anchor, &in_dev_->positions[0],
                                    &out_dev_->licensed_count, &in_dev_->seq, config_dev_,

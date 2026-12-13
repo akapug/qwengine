@@ -74,6 +74,20 @@ void dflash_context_kv_write(const __nv_bfloat16* kv_raw, const __nv_bfloat16* k
                              float eps, __nv_bfloat16* k_ring, __nv_bfloat16* v_ring,
                              cudaStream_t stream);
 
+struct DFlashKvWriteAllTargets {
+    const __nv_bfloat16* k_norm_w[kDflashLayers];
+    __nv_bfloat16* k_ring[kDflashLayers];
+    __nv_bfloat16* v_ring[kDflashLayers];
+};
+
+// Single-launch multi-layer context KV ring write for decode/verify: writes all kDflashLayers
+// layers from packed `kv_raw_all` BF16 [kDflashLayers][T][512] in one grid launch.
+void dflash_context_kv_write_all(const __nv_bfloat16* kv_raw_all,
+                                 const DFlashKvWriteAllTargets& targets,
+                                 const std::int32_t* pos0_dev, const std::int32_t* valid_count_dev,
+                                 std::int32_t T, std::int32_t pos0_host, std::int32_t ring_cap,
+                                 float eps, cudaStream_t stream);
+
 // Builds block embeddings BF16 [B][2048]: row 0 = embed[*anchor_dev], rows 1..B-1 = embed[mask_id],
 // and computes layer-0 plain RMSNorm into `norm0_out` BF16 [B][2048].
 // Also computes `*frontier_out = (pos0_dev ? *pos0_dev : 0) + (add_count_dev ? *add_count_dev : 0)`

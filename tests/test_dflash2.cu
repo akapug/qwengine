@@ -461,6 +461,76 @@ void test_supplement_merge() {
                 max_sl_err, supp_in_topk);
 }
 
+void test_context_kv_write_all_exact() {
+    constexpr int T    = 8;
+    constexpr int ring = kDflashRingCapacity;
+    std::mt19937 rng(99);
+    std::normal_distribution<float> dist(0.0f, 1.0f);
+
+    const std::size_t layer_elems = std::size_t(T) * (2 * kDflashKvDim);
+    std::vector<__nv_bfloat16> h_kv(kDflashLayers * layer_elems);
+    std::vector<__nv_bfloat16> h_knorm(kDflashLayers * kDflashHeadDim);
+    for (auto& v : h_kv) v = to_bf16(dist(rng));
+    for (auto& v : h_knorm) v = to_bf16(1.0f + 0.1f * dist(rng));
+
+    DeviceBuffer d_kv(h_kv.size() * 2);
+    DeviceBuffer d_knorm(h_knorm.size() * 2);
+    DeviceBuffer d_pos0(4), d_valid(4);
+    CUDA_CHECK(cudaMemcpy(d_kv.p, h_kv.data(), d_kv.bytes, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_knorm.p, h_knorm.data(), d_knorm.bytes, cudaMemcpyHostToDevice));
+    // Straddle ring wraparound (2045..2052) and test partial valid_count (5 < 8).
+    const int32_t pos0 = ring - 3, valid = 5;
+    CUDA_CHECK(cudaMemcpy(d_pos0.p, &pos0, 4, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_valid.p, &valid, 4, cudaMemcpyHostToDevice));
+
+    const std::size_t ring_bytes = std::size_t(ring) * kDflashKvDim * 2;
+    std::vector<DeviceBuffer> ref_k, ref_v, got_k, got_v;
+    DFlashKvWriteAllTargets targets{};
+    for (int l = 0; l < kDflashLayers; ++l) {
+        ref_k.emplace_back(ring_bytes);
+        ref_v.emplace_back(ring_bytes);
+        got_k.emplace_back(ring_bytes);
+        got_v.emplace_back(ring_bytes);
+        ref_k.back().fill(0x5a);
+        ref_v.back().fill(0x5a);
+        got_k.back().fill(0x5a);
+        got_v.back().fill(0x5a);
+        targets.k_norm_w[l] = static_cast<const __nv_bfloat16*>(d_knorm.p) + l * kDflashHeadDim;
+        targets.k_ring[l]   = static_cast<__nv_bfloat16*>(got_k.back().p);
+        targets.v_ring[l]   = static_cast<__nv_bfloat16*>(got_v.back().p);
+    }
+
+    for (int l = 0; l < kDflashLayers; ++l) {
+        dflash_context_kv_write(
+            static_cast<const __nv_bfloat16*>(d_kv.p) + std::size_t(l) * layer_elems,
+            targets.k_norm_w[l], static_cast<const int32_t*>(d_pos0.p),
+            static_cast<const int32_t*>(d_valid.p), T, 0, ring, 1e-6f,
+            static_cast<__nv_bfloat16*>(ref_k[l].p), static_cast<__nv_bfloat16*>(ref_v[l].p),
+            nullptr);
+    }
+    dflash_context_kv_write_all(static_cast<const __nv_bfloat16*>(d_kv.p), targets,
+                                static_cast<const int32_t*>(d_pos0.p),
+                                static_cast<const int32_t*>(d_valid.p), T, 0, ring, 1e-6f, nullptr);
+    CUDA_CHECK(cudaDeviceSynchronize());
+
+    std::vector<uint16_t> a(ring_bytes / 2), b(ring_bytes / 2);
+    for (int l = 0; l < kDflashLayers; ++l) {
+        CUDA_CHECK(cudaMemcpy(a.data(), ref_k[l].p, ring_bytes, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(b.data(), got_k[l].p, ring_bytes, cudaMemcpyDeviceToHost));
+        if (a != b) {
+            std::fprintf(stderr, "FAIL dflash_context_kv_write_all K mismatch at layer %d\n", l);
+            std::exit(1);
+        }
+        CUDA_CHECK(cudaMemcpy(a.data(), ref_v[l].p, ring_bytes, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(b.data(), got_v[l].p, ring_bytes, cudaMemcpyDeviceToHost));
+        if (a != b) {
+            std::fprintf(stderr, "FAIL dflash_context_kv_write_all V mismatch at layer %d\n", l);
+            std::exit(1);
+        }
+    }
+    std::printf("PASS dflash_context_kv_write_all (5 layers, ring wrap + valid_count=5: BIT-EXACT)\n");
+}
+
 }  // namespace
 
 int main() {
@@ -469,6 +539,7 @@ int main() {
     test_swa_attention();
     test_selector();
     test_supplement_merge();
+    test_context_kv_write_all_exact();
     std::printf("ALL DFLASH2 KERNEL UNIT TESTS PASSED\n");
     return 0;
 }

@@ -124,6 +124,13 @@ public:
     void dflash_context_materialize(int32_t T, const int32_t* pos0_dev,
                                     const int32_t* valid_count_dev, int32_t pos0_host,
                                     cudaStream_t s);
+    // Split decode/verify context KV materialization so fc + rmsnorm + 5x kv_proj run on
+    // bg_stream concurrently with final_mixer + lm_head + speculative_accept, followed by a
+    // single fused multi-layer ring write once licensed_count is ready.
+    void dflash_context_proj(int32_t T, cudaStream_t s);
+    void dflash_context_kv_write_all(int32_t T, const int32_t* pos0_dev,
+                                     const int32_t* valid_count_dev, int32_t pos0_host,
+                                     cudaStream_t s);
     // DFlash2 5-layer block-diffusion draft + candidate selector (writes 7 drafts + distributions).
     void dflash_draft_block(const int32_t* anchor_dev, const int32_t* pos0_dev,
                             const int32_t* add_count_dev, const uint32_t* seq_dev,
