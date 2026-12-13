@@ -569,25 +569,14 @@ __device__ __forceinline__ std::uint16_t g8_ld_scale2(const void* p, std::uint64
 }
 
 __device__ __forceinline__ void g8_decode_nvfp4(uint4 q, std::uint16_t s, std::uint32_t (&o)[16]) {
-    std::uint32_t s2;
-    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(s2) : "h"(s));
-    const float2 sf          = __half22float2(*reinterpret_cast<const __half2*>(&s2));
+    const float2 sf          = float2_from_e4m3x2(s);
     const __nv_bfloat162 slo = __float2bfloat162_rn(sf.x);
     const __nv_bfloat162 shi = __float2bfloat162_rn(sf.y);
     const std::uint32_t words[4] = {q.x, q.y, q.z, q.w};
 #pragma unroll
     for (int w = 0; w < 4; ++w) {
         std::uint32_t h[4];
-        asm("{\n"
-            ".reg .b8 b0, b1, b2, b3;\n"
-            "mov.b32 {b0, b1, b2, b3}, %4;\n"
-            "cvt.rn.bf16x2.e2m1x2 %0, b0;\n"
-            "cvt.rn.bf16x2.e2m1x2 %1, b1;\n"
-            "cvt.rn.bf16x2.e2m1x2 %2, b2;\n"
-            "cvt.rn.bf16x2.e2m1x2 %3, b3;\n"
-            "}"
-            : "=r"(h[0]), "=r"(h[1]), "=r"(h[2]), "=r"(h[3])
-            : "r"(words[w]));
+        bf16x2_from_e2m1x4(words[w], h);
         const __nv_bfloat162 sc = w < 2 ? slo : shi;
 #pragma unroll
         for (int b = 0; b < 4; ++b) {
