@@ -7,7 +7,9 @@
 #include "serve/translate.h"
 #include "text/frontend.h"
 #include "text/output_session.h"
+#include "text/prompt_lookup.h"
 
+#include <cmath>
 #include <filesystem>
 #include <iostream>
 #include <stdexcept>
@@ -71,6 +73,108 @@ void test_speculation_controller() {
         require(d_hi.k == 7 && d_lo.k == 2, "expected full width on hi_q and kmin=2 on lo_q");
     }
     std::cout << "  speculation_controller ok\n";
+}
+
+void test_prompt_lookup_suffix_cache() {
+    text::PromptLookup pl;
+    require(pl.history_enabled(), "suffix cache enabled by default");
+
+    // 1. Record two distinct outputs and ensure cross-request hit works after context reset
+    //    without bleeding across request boundaries.
+    std::vector<TokenId> resp1;
+    for (TokenId t = 1000; t < 1030; ++t) resp1.push_back(t);  // 30 tokens
+    std::vector<TokenId> resp2;
+    for (TokenId t = 2000; t < 2020; ++t) resp2.push_back(t);  // 20 tokens
+    pl.record_output(resp1);
+    pl.record_output(resp2);
+
+    // Fresh request context ending in tokens 1000..1023 (24-token exact match with resp1).
+    std::vector<TokenId> ctx{5, 6, 7, 8};
+    ctx.insert(ctx.end(), resp1.begin(), resp1.begin() + 24);
+    std::array<TokenId, 7> out{};
+    std::uint32_t n = pl.propose(ctx, out);
+    // Only 6 tokens remain in resp1 (1024..1029) — must NOT bleed into resp2 (2000)!
+    require(n == 6, "cross-request hit stops cleanly at request boundary");
+    require(pl.last_proposal_from_history(), "proposal came from cross-request cache");
+    for (std::uint32_t i = 0; i < n; ++i) {
+        require(out[i] == 1024 + static_cast<TokenId>(i), "cross-request proposed token mismatch");
+    }
+    const float p_long = std::exp(pl.log_probability());
+    require(p_long > 0.78F, "24-token exact cross-request match should have high probability");
+
+    // 2. Short 4-token cross-request match starts conservative (~0.20) so it won't steal rounds
+    //    from DFlash2 until observe() confirms hits.
+    std::vector<TokenId> ctx_short{99, 98, 2000, 2001, 2002, 2003};
+    n = pl.propose(ctx_short, out);
+    require(n == 7 && pl.last_proposal_from_history(), "4-token cross-request match");
+    require(out[0] == 2004 && out[6] == 2010, "4-token continuation tokens");
+    const float p_short_init = std::exp(pl.log_probability());
+    require(p_short_init <= 0.25F, "fresh 4-token cross-request match must stay conservative");
+    pl.observe(std::span<const TokenId>(out.data(), 7));
+    n = pl.propose(ctx_short, out);
+    require(std::exp(pl.log_probability()) > 0.55F, "observe() raises history estimate on hits");
+
+    // 3. In-context priority on equal matches, history priority on strong match vs 2-token noise.
+    std::vector<TokenId> ctx_local;
+    for (TokenId t = 1000; t < 1030; ++t) ctx_local.push_back(t);
+    ctx_local.push_back(55555);  // separator
+    for (TokenId t = 1000; t < 1024; ++t) ctx_local.push_back(t);
+    n = pl.propose(ctx_local, out);
+    require(n == 7 && !pl.last_proposal_from_history(),
+            "in-context match should beat equal-length history match");
+
+    // In-context only has a 2-token match (1022, 1023 -> 777), while history has a 24-token match.
+    std::vector<TokenId> ctx_weak_local{1022, 1023, 777, 888};
+    ctx_weak_local.insert(ctx_weak_local.end(), resp1.begin(), resp1.begin() + 24);
+    n = pl.propose(ctx_weak_local, out);
+    require(n == 6 && pl.last_proposal_from_history(),
+            "24-token cross-request match should beat 2-token in-context coincidence");
+
+    // 4. Disable toggle stops history proposals cleanly.
+    pl.set_history_enabled(false);
+    n = pl.propose(ctx, out);
+    require(n == 0, "disabling history suppresses cross-request proposals");
+    pl.set_history_enabled(true);
+
+    // 5. Ring wraparound safety: overwrite > kHistoryCapacity tokens; old resp1 must be rejected,
+    //    and a sequence straddling the physical ring boundary (65535 -> 0) must match bit-exact.
+    std::vector<TokenId> filler(2048);
+    for (std::size_t chunk = 0; chunk < (text::PromptLookup::kHistoryCapacity / 2048) + 2;
+         ++chunk) {
+        for (std::size_t i = 0; i < filler.size(); ++i) {
+            filler[i] = static_cast<TokenId>(100000 + chunk * 2048 + i);
+        }
+        pl.record_output(filler);
+    }
+    n = pl.propose(ctx, out);
+    require(n == 0, "evicted pre-wraparound entry must be rejected");
+
+    // Chunk 31 straddles physical index 65535 -> 0 (prior writes: 30 + 1 + 20 + 1 + 31*2049 = 63571,
+    // so chunk 31 spans logical [63571, 65619), crossing 65536 at offset 1965 inside chunk 31!).
+    std::vector<TokenId> ctx_straddle{42, 43};
+    const TokenId straddle_base = 100000 + 31 * 2048 + 1960;
+    for (TokenId t = 0; t < 10; ++t) ctx_straddle.push_back(straddle_base + t);
+    n = pl.propose(ctx_straddle, out);
+    require(n == 7 && pl.last_proposal_from_history(),
+            "match straddling physical ring wraparound boundary succeeds");
+    for (std::uint32_t i = 0; i < 7; ++i) {
+        require(out[i] == straddle_base + 10 + static_cast<TokenId>(i),
+                "straddle wraparound continuation token mismatch");
+    }
+
+    // Record a fresh sequence right after wraparound and verify exact match.
+    std::vector<TokenId> wrapped;
+    for (TokenId t = 50000; t < 50020; ++t) wrapped.push_back(t);
+    pl.record_output(wrapped);
+    std::vector<TokenId> ctx_wrap{42, 43};
+    ctx_wrap.insert(ctx_wrap.end(), wrapped.begin(), wrapped.begin() + 10);
+    n = pl.propose(ctx_wrap, out);
+    require(n == 7 && pl.last_proposal_from_history(), "post-wraparound match succeeds");
+    for (std::uint32_t i = 0; i < 7; ++i) {
+        require(out[i] == 50010 + static_cast<TokenId>(i), "post-wraparound token mismatch");
+    }
+
+    std::cout << "  prompt_lookup suffix_cache ok\n";
 }
 
 void test_anthropic_messages_adapter() {
@@ -240,6 +344,7 @@ int main() {
     std::cout << "[test_text_and_spec]\n";
     test_reasoning_effort_and_cli();
     test_speculation_controller();
+    test_prompt_lookup_suffix_cache();
     test_anthropic_messages_adapter();
     test_qwen4_frontend_if_present();
     std::cout << "PASS\n";

@@ -804,6 +804,9 @@ void Engine::Impl::process(RequestState& rq) {
         result.timings.generation_wall_seconds = seconds_between(t_first, t_end);
         local_.decode_seconds += result.timings.decode_seconds;
         sessions_->take(*rt_);  // generation end
+        if (lookup_enabled && !generated.empty()) {
+            lookup_.record_output(generated);
+        }
     } catch (...) {
         seq_.clear();
         sessions_->clear();
