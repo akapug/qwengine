@@ -212,11 +212,11 @@ void Forward::gdn(int32_t l, const StepIo& io, cudaStream_t s, int32_t loop_pass
     case Pass::Decode:
         if (!aux) dense(ws.mix, T, w.ab, k::linear_store_f32(ws.ab), s);
         k::gdn_conv_decode(ws.qkvz, w.conv.data, st.gdn_pool(loop_pass), gi, st.gdn_control(),
-                           ws.conv_out, s);
+                           ws.conv_out, s, 1, &st.gdn_records(loop_pass));
         if (aux) join_aux(s);
         else k::gdn_gating(ws.ab, w.A_log.data, w.dt_bias.data, ws.g, ws.beta, T, s);
         k::gdn_recurrent_decode(ws.conv_out, ws.g, ws.beta, st.gdn_pool(loop_pass), gi,
-                                st.gdn_control(), ws.core, s);
+                                st.gdn_control(), ws.core, s, 1, &st.gdn_records(loop_pass));
         break;
     case Pass::Verify:
         if (!aux) dense(ws.mix, T, w.ab, k::linear_store_f32(ws.ab), s);

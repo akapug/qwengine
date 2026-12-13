@@ -84,6 +84,11 @@ void step_draft_confidence(const kernels::DraftDistribution* dists, StepOutDev* 
 // After speculative_accept (verify, T = k + 1): GDN fold commit count = accepted + 1.
 void step_set_gdn_commit(const StepOutDev* out, kernels::GdnStepControl* control, cudaStream_t s);
 
+// Double-buffered deferred GDN fold bookkeeping (1-thread kernel, no HBM state pass).
+void step_record_gdn_pending(const StepOutDev* out, kernels::GdnPendingFold* pending,
+                             cudaStream_t s);
+void step_clear_gdn_pending(kernels::GdnPendingFold* pending, cudaStream_t s);
+
 // MTP round transition: alignment_ids[j] = j < A ? in.tokens[j+1] : out.anchor (j < T);
 // ar_positions[i] = in.positions[0] + A + 1 + i.
 void step_mtp_transition(const StepInDev* in, const StepOutDev* out, int32_t T,
