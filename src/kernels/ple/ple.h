@@ -23,13 +23,17 @@ namespace qwengine::kernels {
 
 // E[t][i] = bf16(e4m3(rows[t*2048 + i]) * weight_scale) from raw FP8 E4M3 rows [T][16][128].
 // `rows` may live in host-mapped pinned memory or device memory and must be 16-byte aligned.
-// E is BF16 [T][2048].
+// When `ready_flag` and `expected_seq` are non-null, each CTA waits with acquire-sys semantics for
+// `*ready_flag >= *expected_seq` before reading `rows`, letting the CPU gather PLE rows in parallel
+// with Layer 0 GPU execution. E is BF16 [T][2048].
 void ple_dequant(const std::uint8_t* rows, std::int32_t T, float weight_scale, __nv_bfloat16* E,
-                 cudaStream_t stream);
+                 cudaStream_t stream, const std::uint32_t* ready_flag = nullptr,
+                 const std::uint32_t* expected_seq = nullptr);
 
 // Dequantizes 72-byte INT4-mid group-16 PLE rows [T][16][72] (1152 B/token) into BF16 E [T][2048].
 void ple_dequant_int4(const std::uint8_t* rows, std::int32_t T, float weight_scale, __nv_bfloat16* E,
-                      cudaStream_t stream);
+                      cudaStream_t stream, const std::uint32_t* ready_flag = nullptr,
+                      const std::uint32_t* expected_seq = nullptr);
 
 // Device-resident contiguous FP8-E4M3 PLE table ([total_rows][128]) + hash parameters.
 struct PleDeviceTable {

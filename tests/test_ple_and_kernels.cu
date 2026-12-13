@@ -1,6 +1,7 @@
 // GPU + host kernel tests for PLE hashing/dequant/mix and GR norm_down (Qwen4-35B-A3B dims).
 #include "core/arena.h"
 #include "core/device.h"
+#include "core/host_memory.h"
 #include "core/model_dims.h"
 #include "io/ple_store.h"
 #include "kernels/gdn/gdn.h"
@@ -15,12 +16,15 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <iostream>
 #include <numeric>
 #include <random>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -894,6 +898,89 @@ void test_int8_h64_all_paths() {
     require(grel < 1e-2, "gr_norm_down(int8,h64) equivalence failed");
 }
 
+void test_ple_async_prefetch_wait() {
+    constexpr int T              = 8;
+    constexpr int kElems         = T * dims::kHidden;
+    constexpr float kWeightScale = 0.00512695f;
+    std::mt19937 rng(20261213);
+    std::normal_distribution<float> dist(0.0f, 1.2f);
+
+    std::vector<uint8_t> h_fp8(kElems);
+    for (int i = 0; i < kElems; ++i) h_fp8[i] = __nv_fp8_e4m3(dist(rng)).__x;
+    std::vector<uint8_t> h_int4(T * io::kNgramHeads * io::kNgramInt4RowBytes);
+    for (int r = 0; r < T * io::kNgramHeads; ++r) {
+        io::quantize_ple_row_fp8_to_int4(h_fp8.data() + r * io::kNgramRowBytes,
+                                         h_int4.data() + r * io::kNgramInt4RowBytes);
+    }
+
+    // Mapped pinned host staging: [raw PLE rows] + [ready_flag]
+    const std::size_t rows_bytes = (std::max(h_fp8.size(), h_int4.size()) + 255) & ~std::size_t(255);
+    MappedHostBuffer stage(rows_bytes + 64);
+    std::memset(stage.data(), 0, rows_bytes + 64);
+    auto* rows_host  = static_cast<uint8_t*>(stage.data());
+    auto* rows_dev   = static_cast<const uint8_t*>(stage.device_ptr());
+    auto* flag_host  = reinterpret_cast<volatile uint32_t*>(rows_host + rows_bytes);
+    auto* flag_dev   = reinterpret_cast<const uint32_t*>(rows_dev + rows_bytes);
+
+    DeviceBuffer d_seq(16);
+    DeviceBuffer d_out_fp8(kElems * sizeof(__nv_bfloat16));
+    DeviceBuffer d_out_int4(kElems * sizeof(__nv_bfloat16));
+    DeviceBuffer d_ref_fp8(kElems * sizeof(__nv_bfloat16));
+    DeviceBuffer d_ref_int4(kElems * sizeof(__nv_bfloat16));
+
+    cudaStream_t s = nullptr;
+    CUDA_CHECK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
+
+    // 1. FP8 async prefetch: launch BEFORE writing host rows, then write + release-signal.
+    uint32_t seq = 1;
+    CUDA_CHECK(cudaMemcpyAsync(d_seq.p, &seq, sizeof(seq), cudaMemcpyHostToDevice, s));
+    ple_dequant(rows_dev, T, kWeightScale, static_cast<__nv_bfloat16*>(d_out_fp8.p), s, flag_dev,
+                static_cast<const uint32_t*>(d_seq.p));
+    (void)cudaStreamQuery(s);
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    std::memcpy(rows_host, h_fp8.data(), h_fp8.size());
+    std::atomic_thread_fence(std::memory_order_release);
+    *flag_host = seq;
+    CUDA_CHECK(cudaStreamSynchronize(s));
+
+    // Reference without wait flag.
+    ple_dequant(rows_dev, T, kWeightScale, static_cast<__nv_bfloat16*>(d_ref_fp8.p), s);
+    CUDA_CHECK(cudaStreamSynchronize(s));
+
+    std::vector<uint16_t> got_fp8(kElems), ref_fp8(kElems);
+    CUDA_CHECK(cudaMemcpy(got_fp8.data(), d_out_fp8.p, d_out_fp8.bytes, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(ref_fp8.data(), d_ref_fp8.p, d_ref_fp8.bytes, cudaMemcpyDeviceToHost));
+    for (int i = 0; i < kElems; ++i) {
+        require(got_fp8[i] == ref_fp8[i], "ple_dequant async wait mismatch");
+    }
+
+    // 2. INT4 async prefetch: reset rows to 0, launch BEFORE writing INT4 rows, then signal seq=2.
+    std::memset(rows_host, 0, h_int4.size());
+    seq = 2;
+    CUDA_CHECK(cudaMemcpyAsync(d_seq.p, &seq, sizeof(seq), cudaMemcpyHostToDevice, s));
+    ple_dequant_int4(rows_dev, T, kWeightScale, static_cast<__nv_bfloat16*>(d_out_int4.p), s,
+                     flag_dev, static_cast<const uint32_t*>(d_seq.p));
+    (void)cudaStreamQuery(s);
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    std::memcpy(rows_host, h_int4.data(), h_int4.size());
+    std::atomic_thread_fence(std::memory_order_release);
+    *flag_host = seq;
+    CUDA_CHECK(cudaStreamSynchronize(s));
+
+    ple_dequant_int4(rows_dev, T, kWeightScale, static_cast<__nv_bfloat16*>(d_ref_int4.p), s);
+    CUDA_CHECK(cudaStreamSynchronize(s));
+
+    std::vector<uint16_t> got_i4(kElems), ref_i4(kElems);
+    CUDA_CHECK(cudaMemcpy(got_i4.data(), d_out_int4.p, d_out_int4.bytes, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(ref_i4.data(), d_ref_int4.p, d_ref_int4.bytes, cudaMemcpyDeviceToHost));
+    for (int i = 0; i < kElems; ++i) {
+        require(got_i4[i] == ref_i4[i], "ple_dequant_int4 async wait mismatch");
+    }
+
+    CUDA_CHECK(cudaStreamDestroy(s));
+    std::cout << "  ple_async_prefetch_wait (FP8 + INT4, T=8): BIT-EXACT\n";
+}
+
 }  // namespace
 
 int main() {
@@ -908,6 +995,7 @@ int main() {
     test_indexer_select_exact();
     test_int8_a8w8_and_gr();
     test_int8_h64_all_paths();
+    test_ple_async_prefetch_wait();
     std::cout << "PASS\n";
     return 0;
 }

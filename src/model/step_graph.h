@@ -79,9 +79,11 @@ class StepRunner {
   bool dflash_;
   bool logit_diagnostics_;
   bool raw_greedy_ = true;
+  bool async_ple_ = true;
   int32_t bg_fold_ctas_ = 128;
+  uint32_t ple_seq_ = 0;
   DeviceBuffer dev_;
-  MappedHostBuffer host_;  // StepInDev, then StepOutDev
+  MappedHostBuffer host_;  // StepInDev, StepOutDev, then async PLE ready sequence flag
   StepInDev* in_dev_ = nullptr;
   StepOutDev* out_dev_ = nullptr;
   StepScratch* scratch_ = nullptr;
@@ -91,8 +93,10 @@ class StepRunner {
   float* x_ar_ = nullptr;
   StepInDev* in_host_ = nullptr;
   StepOutDev* out_host_ = nullptr;
-  const StepInDev* in_mapped_ = nullptr;  // device aliases of in_host_ / out_host_
+  volatile uint32_t* ple_ready_host_ = nullptr;
+  const StepInDev* in_mapped_ = nullptr;  // device aliases of in_host_ / out_host_ / ple_ready_host_
   StepOutDev* out_mapped_ = nullptr;
+  const uint32_t* ple_ready_mapped_ = nullptr;
   std::array<int32_t, kStepMaxTokens> last_mtp_{};  // drafts of the previous result (dists_->next)
   int32_t last_mtp_count_ = 0;
   // Separate graph banks for [0]=sampled/penalized and [1]=raw-greedy so switching modes never

@@ -46,14 +46,40 @@ __device__ __forceinline__ std::uint8_t load_relaxed_sys_u8(const void* p) {
     return static_cast<std::uint8_t>(v);
 }
 
+__device__ __forceinline__ std::uint32_t load_acquire_sys_u32(const void* p) {
+    std::uint32_t v;
+    asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+    return v;
+}
+
+__device__ __forceinline__ void wait_ple_ready(const std::uint32_t* ready_flag,
+                                               const std::uint32_t* expected_seq) {
+    if (threadIdx.x == 0) {
+        const std::uint32_t want = *pdl_coherent(expected_seq);
+        while (static_cast<std::int32_t>(load_acquire_sys_u32(ready_flag) - want) < 0) {
+            __nanosleep(64);
+        }
+    }
+    __syncthreads();
+}
+
 inline constexpr int kInt4RowBytes      = 72;
 inline constexpr int kTokenInt4RawBytes = dims::kPleHeads * kInt4RowBytes;  // 16 * 72 = 1152
 
 // One CTA per token: 256 threads = 16 heads x 16 threads/head.
 // Each thread reads 4 packed bytes (8 nibbles) + 1 FP8-E4M3 group-16 scale byte and writes 8 BF16s.
 __launch_bounds__(kDequantThreads) __global__
-    void ple_dequant_int4_kernel(const std::uint8_t* rows, float scale_div_7_5, __nv_bfloat16* E) {
-    pdl_trigger();
+    void ple_dequant_int4_kernel(const std::uint8_t* rows, float scale_div_7_5, __nv_bfloat16* E,
+                                 const std::uint32_t* ready_flag,
+                                 const std::uint32_t* expected_seq) {
+    const bool async_wait = (ready_flag != nullptr && expected_seq != nullptr);
+    if (async_wait) {
+        pdl_wait();
+        wait_ple_ready(ready_flag, expected_seq);
+        pdl_trigger();
+    } else {
+        pdl_trigger();
+    }
     const int t    = static_cast<int>(blockIdx.x);
     const int tid  = static_cast<int>(threadIdx.x);
     const int head = tid >> 4;  // 0..15
@@ -62,7 +88,7 @@ __launch_bounds__(kDequantThreads) __global__
         rows + static_cast<std::int64_t>(t) * kTokenInt4RawBytes + head * kInt4RowBytes;
     const std::uint32_t packed = load_relaxed_sys_u32(hrow + sub * 4);
     const std::uint8_t sb      = load_relaxed_sys_u8(hrow + 64 + (sub >> 1));
-    pdl_wait();
+    if (!async_wait) pdl_wait();
 
     const float sc = float2_from_e4m3x2(static_cast<std::uint16_t>(sb)).x * scale_div_7_5;
 
@@ -78,13 +104,22 @@ __launch_bounds__(kDequantThreads) __global__
 
 // One CTA per token: 256 threads x 8 FP8 elements = 2048 BF16 outputs.
 __launch_bounds__(kDequantThreads) __global__
-    void ple_dequant_fp8_kernel(const std::uint8_t* rows, float scale, __nv_bfloat16* E) {
-    pdl_trigger();
+    void ple_dequant_fp8_kernel(const std::uint8_t* rows, float scale, __nv_bfloat16* E,
+                                const std::uint32_t* ready_flag,
+                                const std::uint32_t* expected_seq) {
+    const bool async_wait = (ready_flag != nullptr && expected_seq != nullptr);
+    if (async_wait) {
+        pdl_wait();
+        wait_ple_ready(ready_flag, expected_seq);
+        pdl_trigger();
+    } else {
+        pdl_trigger();
+    }
     const int t   = static_cast<int>(blockIdx.x);
     const int tid = static_cast<int>(threadIdx.x);
     const std::uint8_t* src = rows + static_cast<std::int64_t>(t) * kTokenRawBytes + tid * 8;
     const uint2 q           = load_relaxed_sys_u2(src);
-    pdl_wait();
+    if (!async_wait) pdl_wait();
 
     const std::uint32_t words[2] = {q.x, q.y};
     __align__(16) __nv_bfloat16 out[8];
@@ -335,26 +370,30 @@ inline constexpr int kFoldThreads = 128;
 } // namespace
 
 void ple_dequant(const std::uint8_t* rows, std::int32_t T, float weight_scale, __nv_bfloat16* E,
-                 cudaStream_t stream) {
+                 cudaStream_t stream, const std::uint32_t* ready_flag,
+                 const std::uint32_t* expected_seq) {
     if (T == 0) { return; }
     if (reinterpret_cast<std::uintptr_t>(rows) % 16 != 0 ||
         reinterpret_cast<std::uintptr_t>(E) % 16 != 0) {
         throw std::invalid_argument("ple_dequant: rows and E must be 16-byte aligned");
     }
     CUDA_CHECK(pdl_launch(ple_dequant_fp8_kernel, dim3(static_cast<unsigned int>(T)),
-                          dim3(kDequantThreads), 0, stream, rows, weight_scale, E));
+                          dim3(kDequantThreads), 0, stream, rows, weight_scale, E, ready_flag,
+                          expected_seq));
     CUDA_CHECK(cudaGetLastError());
 }
 
 void ple_dequant_int4(const std::uint8_t* rows, std::int32_t T, float weight_scale, __nv_bfloat16* E,
-                      cudaStream_t stream) {
+                      cudaStream_t stream, const std::uint32_t* ready_flag,
+                      const std::uint32_t* expected_seq) {
     if (T == 0) { return; }
     if (reinterpret_cast<std::uintptr_t>(rows) % 16 != 0 ||
         reinterpret_cast<std::uintptr_t>(E) % 16 != 0) {
         throw std::invalid_argument("ple_dequant_int4: rows and E must be 16-byte aligned");
     }
     CUDA_CHECK(pdl_launch(ple_dequant_int4_kernel, dim3(static_cast<unsigned int>(T)),
-                          dim3(kDequantThreads), 0, stream, rows, weight_scale * (1.0f / 7.5f), E));
+                          dim3(kDequantThreads), 0, stream, rows, weight_scale * (1.0f / 7.5f), E,
+                          ready_flag, expected_seq));
     CUDA_CHECK(cudaGetLastError());
 }
 

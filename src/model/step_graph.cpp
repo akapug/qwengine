@@ -7,7 +7,9 @@
 #include "kernels/ple/ple.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <vector>
@@ -77,13 +79,23 @@ StepRunner::StepRunner(ModelRuntime& rt, bool use_graphs, bool mtp, bool logit_d
     config_dev_   = reinterpret_cast<k::SamplingConfig*>(b + l.config);
     token_counts_ = reinterpret_cast<int32_t*>(b + l.counts);
     x_ar_         = reinterpret_cast<float*>(b + l.x_ar);
-    host_         = MappedHostBuffer(align_up(sizeof(StepInDev)) + sizeof(StepOutDev));
+    host_         = MappedHostBuffer(align_up(sizeof(StepInDev)) + align_up(sizeof(StepOutDev)) + 64);
     in_host_      = static_cast<StepInDev*>(host_.data());
     out_host_     = reinterpret_cast<StepOutDev*>(static_cast<unsigned char*>(host_.data()) +
                                               align_up(sizeof(StepInDev)));
-    in_mapped_    = static_cast<const StepInDev*>(host_.device_ptr());
-    out_mapped_   = reinterpret_cast<StepOutDev*>(static_cast<unsigned char*>(host_.device_ptr()) +
-                                                align_up(sizeof(StepInDev)));
+    ple_ready_host_ = reinterpret_cast<volatile uint32_t*>(
+        static_cast<unsigned char*>(host_.data()) + align_up(sizeof(StepInDev)) +
+        align_up(sizeof(StepOutDev)));
+    *ple_ready_host_  = 0u;
+    in_mapped_        = static_cast<const StepInDev*>(host_.device_ptr());
+    out_mapped_       = reinterpret_cast<StepOutDev*>(static_cast<unsigned char*>(host_.device_ptr()) +
+                                                      align_up(sizeof(StepInDev)));
+    ple_ready_mapped_ = reinterpret_cast<const uint32_t*>(
+        static_cast<unsigned char*>(host_.device_ptr()) + align_up(sizeof(StepInDev)) +
+        align_up(sizeof(StepOutDev)));
+    if (const char* env = std::getenv("QWENGINE_ASYNC_PLE")) {
+        async_ple_ = (std::atoi(env) != 0);
+    }
     set_sampling(k::SamplingConfig{});
 }
 
@@ -229,6 +241,10 @@ void StepRunner::enqueue_step(int32_t T, cudaStream_t s, bool draft) {
     io.positions       = in_dev_->positions;
     io.pass            = T == 1 ? Pass::Decode : Pass::Verify;
     io.ple_history_dev = in_dev_->ple_history;
+    if (!rt_.ple_in_vram() && async_ple_) {
+        io.ple_ready_flag   = ple_ready_mapped_;
+        io.ple_expected_seq = &in_dev_->ple_seq;
+    }
     fwd.embed(io, s);
     fwd.all_layers(io, s);
     fwd.final_mixer(rt_.weights().mixer(), ws.X, T, ws.mix, s);
@@ -387,6 +403,8 @@ StepResult StepRunner::step(int32_t anchor, std::span<const int32_t> drafts, boo
                                std::equal(drafts.begin(), drafts.end(), last_mtp_.begin());
     in_host_->ple_history[0] = rt_.ngram_history().prev1;
     in_host_->ple_history[1] = rt_.ngram_history().prev2;
+    const uint32_t ple_seq   = ++ple_seq_;
+    in_host_->ple_seq        = ple_seq;
 
     auto& graph_slot = graphs_[raw_greedy_ ? 1u : 0u][std::size_t(T)];
     if (graph && !graph_slot) {
@@ -398,21 +416,36 @@ StepResult StepRunner::step(int32_t anchor, std::span<const int32_t> drafts, boo
         CUDA_CHECK(cudaStreamSynchronize(s));
     }
     const auto t0 = std::chrono::steady_clock::now();
-    // Gather T * 2048 B of FP8 PLE rows from mmap/RAM into host-mapped pinned memory before launch
-    // (skipped completely when the PLE table is VRAM-resident).
-    if (rt_.ple_in_vram()) {
-        rt_.ple_store().note_lookups(static_cast<std::uint64_t>(T) * io::kNgramHeads);
-    } else {
-        rt_.ple_store().gather_tokens(in_host_->tokens, T, rt_.ngram_history(), rt_.ple_staging_host());
-    }
     if (dflash_) {
         rt_.note_dflash_tokens(std::span<const int32_t>(&anchor, 1));
         rt_.sync_dflash_supplement(s);
+    }
+    const bool overlap_ple = !rt_.ple_in_vram() && async_ple_;
+    if (rt_.ple_in_vram()) {
+        rt_.ple_store().note_lookups(static_cast<std::uint64_t>(T) * io::kNgramHeads);
+    } else if (!overlap_ple) {
+        rt_.ple_store().gather_tokens(in_host_->tokens, T, rt_.ngram_history(), rt_.ple_staging_host());
     }
     if (graph) {
         graph_slot->launch(s);
     } else {
         enqueue_step(T, s, draft);
+    }
+    if (overlap_ple) {
+        // Overlap host RAM PLE gather behind Layer 0 (GR + GDN + MoE) GPU execution; RAII guard
+        // ensures the GPU ready flag is always released even if an exception unwinds.
+        struct PleSignalGuard {
+            volatile uint32_t* flag;
+            uint32_t seq;
+            ~PleSignalGuard() {
+                std::atomic_thread_fence(std::memory_order_release);
+                *flag = seq;
+            }
+        } signal_guard{ple_ready_host_, ple_seq};
+        // Flush graph submission to the GPU immediately so Layer 0 runs concurrently with gather.
+        (void)cudaStreamQuery(s);
+        rt_.ple_store().gather_tokens(in_host_->tokens, T, rt_.ngram_history(),
+                                      rt_.ple_staging_host());
     }
     CUDA_CHECK(cudaStreamSynchronize(s));
     const double secs =

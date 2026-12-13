@@ -55,6 +55,9 @@ struct StepIo {
     const uint8_t* ple_rows        = nullptr;
     // Optional event recorded on `s` once ple_dequant finishes reading ple_rows.
     cudaEvent_t ple_done           = nullptr;
+    // Optional async host-PLE sync (non-null -> ple_dequant waits for *ple_ready_flag >= *ple_expected_seq).
+    const uint32_t* ple_ready_flag   = nullptr;
+    const uint32_t* ple_expected_seq = nullptr;
 };
 
 struct ForwardContext {
