@@ -331,15 +331,23 @@ void test_selector() {
     CUDA_CHECK(cudaDeviceSynchronize());
 
     std::vector<int32_t> got(slots);
+    std::vector<DraftDistribution> got_dist(slots);
     CUDA_CHECK(cudaMemcpy(got.data(), dout.p, dout.bytes, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(got_dist.data(), ddist.p, ddist.bytes, cudaMemcpyDeviceToHost));
     for (int i = 0; i < slots; ++i) {
         if (got[i] != ref_drafts[i]) {
             std::fprintf(stderr, "FAIL selector slot %d: got %d ref %d\n", i, got[i],
                          ref_drafts[i]);
             std::exit(1);
         }
+        if (got_dist[i].n != -1 || got_dist[i].ids[0] != ref_drafts[i] ||
+            !(got_dist[i].probs[0] > 0.0f && got_dist[i].probs[0] <= 1.0f)) {
+            std::fprintf(stderr, "FAIL selector greedy conf slot %d: n=%d id=%d p=%f\n", i,
+                         got_dist[i].n, got_dist[i].ids[0], got_dist[i].probs[0]);
+            std::exit(1);
+        }
     }
-    std::printf("PASS dflash_select_candidates (exact greedy match)\n");
+    std::printf("PASS dflash_select_candidates (exact greedy match + confidence)\n");
 }
 
 void test_supplement_merge() {

@@ -515,11 +515,18 @@ __global__ void draft_confidence_kernel(const kernels::DraftDistribution* dists,
   if (j >= slots) return;
   const kernels::DraftDistribution& d = dists[j];
   const int32_t token = out->mtp_drafts[j];
-  float conf = d.n > 0 ? 0.0f : 1.0f;
-  float expected = d.n > 0 ? 0.0f : 1.0f;
-  for (int i = 0; i < d.n && i < kernels::kDraftSupport; ++i) {
-    if (d.ids[i] == token) conf = d.probs[i];
-    expected += d.probs[i] * d.probs[i];
+  float conf = 1.0f;
+  float expected = 1.0f;
+  if (d.n < 0) {
+    conf = d.probs[0];
+    expected = d.probs[0];
+  } else if (d.n > 0) {
+    conf = 0.0f;
+    expected = 0.0f;
+    for (int i = 0; i < d.n && i < kernels::kDraftSupport; ++i) {
+      if (d.ids[i] == token) conf = d.probs[i];
+      expected += d.probs[i] * d.probs[i];
+    }
   }
   out->draft_conf[j] = conf;
   out->draft_conf_expected[j] = expected;

@@ -1091,7 +1091,16 @@ __launch_bounds__(256) __global__ void dflash_select_candidates_kernel(
                         best   = c;
                     }
                 }
-                if (dists_out) dists_out[i].n = 0;
+                if (dists_out) {
+                    // Store greedy softmax confidence in sentinel n=-1 (speculative_accept treats
+                    // n <= 0 as one-hot, while step_draft_confidence reads p_max for width trim).
+                    float z = 0.0f;
+                    for (int c = 0; c < kDflashSelectorTopK; ++c) z += expf(scores[c] - best_s);
+                    const float p_max     = (z > 0.0f) ? (1.0f / z) : 1.0f;
+                    dists_out[i].n        = -1;
+                    dists_out[i].ids[0]   = s_cids[best];
+                    dists_out[i].probs[0] = p_max;
+                }
             } else {
                 const int slot = min(slot_base + i, 7);
                 float probs[kDflashSelectorTopK];

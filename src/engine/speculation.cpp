@@ -111,22 +111,35 @@ SpecDecision SpeculationController::decide(int mtp_drafts_available, int lookup_
   // output toward drafts the proposal favours; this rule depends only on what is fixed
   // before d_j is drawn, so the output distribution remains exact.
   const auto trim_dflash_width = [&](int kd) {
-    static const std::pair<double, int> conf_rule = [] {
+    struct ConfRule {
+      double tau = 0.35;
+      int kmin   = 2;
+      bool from_env = false;
+    };
+    static const ConfRule conf_rule = [] {
       const char* e = std::getenv("QWENGINE_SPEC_CONF");
-      if (e == nullptr || e[0] == '\0') return std::pair<double, int>{0.35, 2};
+      if (e == nullptr || e[0] == '\0') return ConfRule{0.35, 2, false};
       char* end = nullptr;
       const double tau = std::strtod(e, &end);
       const int kmin = (end != nullptr && *end == '/') ? std::atoi(end + 1) : 1;
-      return std::pair<double, int>{tau, std::max(1, kmin)};
+      return ConfRule{tau, std::max(1, kmin), true};
     }();
-    if (conf_rule.first > 0.0 && int(mtp_conf.size()) >= kd && int(mtp_conf_expected.size()) >= kd) {
+    if (conf_rule.tau > 0.0 && int(mtp_conf.size()) >= kd && int(mtp_conf_expected.size()) >= kd) {
+      // Greedy DFlash2 emits exact softmax top-1 probability in both conf and conf_expected
+      // (whereas sampled mode emits q(d) and sum_x q(x)^2). Use calibrated 0.25 default for greedy
+      // while keeping 0.35 untouched for sampled mode unless QWENGINE_SPEC_CONF overrides both.
+      bool greedy_conf = !conf_rule.from_env && kd > 0;
+      for (int j = 0; greedy_conf && j < kd; ++j) {
+        if (mtp_conf[size_t(j)] != mtp_conf_expected[size_t(j)]) greedy_conf = false;
+      }
+      const double tau = greedy_conf ? 0.25 : conf_rule.tau;
       double run = 1.0;
       int k = 0;
-      while (k < kd && run * double(mtp_conf_expected[size_t(k)]) >= conf_rule.first) {
+      while (k < kd && run * double(mtp_conf_expected[size_t(k)]) >= tau) {
         run *= double(mtp_conf[size_t(k)]);
         ++k;
       }
-      kd = std::min(kd, std::max(k, conf_rule.second));
+      kd = std::min(kd, std::max(k, conf_rule.kmin));
     }
     return kd;
   };
