@@ -89,6 +89,8 @@ void advise_sequential(int, std::uint64_t) noexcept {}
 
 void advise_dontneed(int, std::uint64_t, std::uint64_t) noexcept {}
 
+void advise_willneed(int, std::uint64_t, std::uint64_t) noexcept {}
+
 void* map_read(int fd, std::size_t len) {
     const HANDLE h = os_handle(fd);
     if (h == INVALID_HANDLE_VALUE) {
@@ -116,6 +118,8 @@ void unmap(void* addr, std::size_t) noexcept {
 }
 
 void advise_random(void*, std::size_t) noexcept {}
+
+bool mapping_mostly_resident(void*, std::size_t) noexcept { return false; }
 
 void* alloc_aligned_region(std::size_t bytes, std::size_t align) {
     // Reserve an oversized range to find an aligned address, release it and claim exactly
@@ -194,6 +198,11 @@ void advise_dontneed(int fd, std::uint64_t offset, std::uint64_t len) noexcept {
                           POSIX_FADV_DONTNEED);
 }
 
+void advise_willneed(int fd, std::uint64_t offset, std::uint64_t len) noexcept {
+    (void)::posix_fadvise(fd, static_cast<off_t>(offset), static_cast<off_t>(len),
+                          POSIX_FADV_WILLNEED);
+}
+
 void* map_read(int fd, std::size_t len) {
     void* addr = ::mmap(nullptr, len, PROT_READ, MAP_SHARED, fd, 0);
     return addr == MAP_FAILED ? nullptr : addr;
@@ -204,6 +213,38 @@ void unmap(void* addr, std::size_t len) noexcept {
 }
 
 void advise_random(void* addr, std::size_t len) noexcept { (void)::madvise(addr, len, MADV_RANDOM); }
+
+bool mapping_mostly_resident(void* addr, std::size_t len) noexcept {
+#if defined(__linux__)
+    if (addr == nullptr || len == 0) return false;
+    const long ps = ::sysconf(_SC_PAGESIZE);
+    if (ps <= 0) return false;
+    const std::size_t page_size  = static_cast<std::size_t>(ps);
+    const std::size_t total_pages = (len + page_size - 1) / page_size;
+    constexpr std::size_t kSamples = 128;
+    const std::size_t step         = total_pages > kSamples ? total_pages / kSamples : 1;
+    std::size_t checked            = 0;
+    std::size_t resident           = 0;
+    unsigned char vec[16];
+    for (std::size_t p = 0; p < total_pages && checked < kSamples * 16; p += step) {
+        const std::size_t chunk_pages = (p + 16 <= total_pages) ? 16 : (total_pages - p);
+        const std::size_t off_bytes   = p * page_size;
+        const std::size_t chunk_bytes = chunk_pages * page_size;
+        if (::mincore(static_cast<unsigned char*>(addr) + off_bytes, chunk_bytes, vec) != 0) {
+            return false;
+        }
+        for (std::size_t i = 0; i < chunk_pages; ++i) {
+            if (vec[i] & 1u) ++resident;
+            ++checked;
+        }
+    }
+    return checked > 0 && resident * 10 >= checked * 9;
+#else
+    (void)addr;
+    (void)len;
+    return false;
+#endif
+}
 
 void* alloc_aligned_region(std::size_t bytes, std::size_t align) {
     const std::size_t span = bytes + align;

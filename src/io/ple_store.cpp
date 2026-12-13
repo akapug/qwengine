@@ -358,25 +358,46 @@ void PleStore::start_background_prewarm() {
         return;
     }
 
-    std::vector<std::pair<std::filesystem::path, std::size_t>> targets;
+    struct PrewarmTarget {
+        std::filesystem::path path;
+        void* addr         = nullptr;
+        std::size_t length = 0;
+    };
+    std::vector<PrewarmTarget> targets;
     targets.reserve(mappings_.size());
-    for (const auto& m : mappings_) targets.emplace_back(m.path, m.length);
+    for (const auto& m : mappings_) targets.push_back(PrewarmTarget{m.path, m.addr, m.length});
 
     prewarm_stop_.store(false, std::memory_order_relaxed);
     prewarm_thread_ = std::thread([this, targets = std::move(targets)] {
-        constexpr std::size_t kBufBytes = 4ULL << 20;  // 4 MiB sequential chunks
-        std::vector<std::uint8_t> buf(kBufBytes);
-        for (const auto& [path, len] : targets) {
+        constexpr std::size_t kChunkBytes = 4ULL << 20;  // 4 MiB async kernel prefetch chunks
+#if defined(_WIN32)
+        std::vector<std::uint8_t> buf(kChunkBytes);
+#endif
+        for (const auto& t : targets) {
             if (prewarm_stop_.load(std::memory_order_relaxed)) return;
-            const int fd = sys::open_read(path);
+            // Skip files already resident in OS page cache (avoids redundant I/O & L3 thrashing).
+            if (sys::mapping_mostly_resident(t.addr, t.length)) continue;
+            const int fd = sys::open_read(t.path);
             if (fd < 0) continue;
-            sys::advise_sequential(fd, len);
             std::size_t off = 0;
-            while (off < len && !prewarm_stop_.load(std::memory_order_relaxed)) {
-                const std::size_t want = std::min(kBufBytes, len - off);
-                const std::int64_t n   = sys::pread(fd, buf.data(), want, off);
+            while (off < t.length && !prewarm_stop_.load(std::memory_order_relaxed)) {
+                while (prewarm_pause_.load(std::memory_order_relaxed) > 0 &&
+                       !prewarm_stop_.load(std::memory_order_relaxed)) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                }
+                if (prewarm_stop_.load(std::memory_order_relaxed)) break;
+                const std::size_t want = std::min(kChunkBytes, t.length - off);
+#if defined(_WIN32)
+                const std::int64_t n = sys::pread(fd, buf.data(), want, off);
                 if (n <= 0) break;
                 off += static_cast<std::size_t>(n);
+#else
+                // Asynchronous kernel-only page-cache prefetch: zero userspace copy / L3 pollution,
+                // and leaves MADV_RANDOM intact on the mapped PLE inode.
+                sys::advise_willneed(fd, off, want);
+                off += want;
+                std::this_thread::sleep_for(std::chrono::microseconds(200));
+#endif
             }
             sys::close_fd(fd);
         }

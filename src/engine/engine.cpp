@@ -521,6 +521,11 @@ void Engine::Impl::publish_stats() {
 }
 
 void Engine::Impl::process(RequestState& rq) {
+    struct ScopedPrewarmPause {
+        io::PleStore& store;
+        explicit ScopedPrewarmPause(io::PleStore& s) : store(s) { store.pause_prewarm(); }
+        ~ScopedPrewarmPause() { store.resume_prewarm(); }
+    } prewarm_pause(rt_->ple_store());
     const auto t_begin = Clock::now();
     GenerationResult result;
     result.prompt                     = rq.summary;

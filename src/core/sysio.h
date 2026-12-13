@@ -23,12 +23,17 @@ std::int64_t pread(int fd, void* dst, std::size_t bytes, std::uint64_t offset);
 void advise_sequential(int fd, std::uint64_t len) noexcept;
 // Hint that a file range is no longer needed in page cache (no-op where unsupported).
 void advise_dontneed(int fd, std::uint64_t offset, std::uint64_t len) noexcept;
+// Hint that a file range should be asynchronously prefetched into OS page cache (no-op where unsupported).
+void advise_willneed(int fd, std::uint64_t offset, std::uint64_t len) noexcept;
 
 // Read-only shared mapping of the first `len` bytes of `fd`. nullptr on failure (errno set).
 void* map_read(int fd, std::size_t len);
 void unmap(void* addr, std::size_t len) noexcept;
 // Random-access hint for a mapping (no-op where unsupported).
 void advise_random(void* addr, std::size_t len) noexcept;
+// Fast sampled residency check (Linux mincore): true if >= 90% of sampled pages are already in
+// OS page cache (false when cold or unsupported).
+bool mapping_mostly_resident(void* addr, std::size_t len) noexcept;
 
 // Anonymous read/write region of `bytes` (a multiple of `align`) starting on an `align`
 // boundary; pages are not touched. Throws std::runtime_error on failure.

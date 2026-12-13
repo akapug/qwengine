@@ -123,10 +123,10 @@ void StepRunner::warmup_graphs() {
     const bool saved_raw_greedy = raw_greedy_;
     const bool draft_en         = mtp_ || dflash_;
     std::vector<int32_t> widths;
-    if (dflash_) {
-        widths = {1, 8};
-    } else if (mtp_) {
-        widths = {1, 2, 3, 4};
+    if (dflash_ || mtp_) {
+        // Warm every verify width (T=1..8) used by DFlash2 confidence trimming, MTP, and
+        // PromptLookup so the first request never stalls mid-decode capturing CUDA graphs.
+        widths = {1, 2, 3, 4, 5, 6, 7, 8};
     } else {
         widths = {1};
     }

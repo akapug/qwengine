@@ -97,9 +97,13 @@ public:
     // Releases host mmap regions once the table has been uploaded into VRAM.
     void release_host_mappings();
 
-    // Starts a non-blocking sequential background reader to warm the Linux page cache when system
+    // Starts a non-blocking idle-only background pre-warmer for cold OS page cache when system
     // RAM has sufficient MemAvailable headroom (or forced via QWENGINE_PLE_PREWARM=1).
     void start_background_prewarm();
+    // Pauses/resumes background prewarm while active inference is running so prewarm never
+    // competes with decode/prefill for DRAM, L3 cache, or page-cache locks.
+    void pause_prewarm() noexcept { prewarm_pause_.fetch_add(1, std::memory_order_relaxed); }
+    void resume_prewarm() noexcept { prewarm_pause_.fetch_sub(1, std::memory_order_relaxed); }
 
     // Gathers raw FP8 E4M3 rows [T][16][128] into `staging` (T * 2048 bytes, 16-byte aligned).
     // Uses multi-threaded parallel gathers for T >= 64 to saturate NVMe/DRAM concurrency.
@@ -147,8 +151,9 @@ private:
     std::uint8_t* job_staging_    = nullptr;
     std::size_t job_total_        = 0;
 
-    // Non-blocking sequential page-cache pre-warmer for host-RAM mode.
+    // Non-blocking idle-only page-cache pre-warmer for host-RAM mode.
     std::atomic<bool> prewarm_stop_{false};
+    std::atomic<int> prewarm_pause_{0};
     std::thread prewarm_thread_;
 };
 
