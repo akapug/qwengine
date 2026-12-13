@@ -140,6 +140,42 @@ void apply_draft_shape(kernels::SamplingConfig& sampling) {
     }
 }
 
+// Opt-in FLy entropy-gated relaxed verification (default 0 = strictly lossless).
+// CLI --spec-relaxed takes precedence; otherwise QWENGINE_SPEC_RELAXED="tau[/min_entropy]".
+void apply_spec_relaxed(kernels::SamplingConfig& sampling, const SpeculativeOptions& spec_opts) {
+    float tau = spec_opts.relaxed_tau;
+    float ent = spec_opts.relaxed_entropy;
+    if (!(tau > 0.0f)) {
+        static const std::pair<float, float> env_cfg = []() -> std::pair<float, float> {
+            const char* env = std::getenv("QWENGINE_SPEC_RELAXED");
+            if (env == nullptr || env[0] == '\0') return {0.0f, 1.2f};
+            std::string s(env);
+            const std::size_t slash = s.find('/');
+            float t = 0.0f;
+            float h = 1.2f;
+            try {
+                t = std::stof(s.substr(0, slash));
+                if (slash != std::string::npos) h = std::stof(s.substr(slash + 1));
+            } catch (const std::exception&) {
+                throw std::invalid_argument("QWENGINE_SPEC_RELAXED: bad value '" + s + "'");
+            }
+            if (!std::isfinite(t) || !std::isfinite(h) || t < 0.0f || t > 5.0f || h < 0.0f) {
+                throw std::invalid_argument("QWENGINE_SPEC_RELAXED: out of range '" + s + "'");
+            }
+            if (t > 0.0f) {
+                spdlog::info("FLy relaxed speculative verification enabled via "
+                             "QWENGINE_SPEC_RELAXED={} (tau={}, min_entropy={:.2f} nats)",
+                             s, t, h);
+            }
+            return {t, h};
+        }();
+        tau = env_cfg.first;
+        ent = env_cfg.second;
+    }
+    sampling.spec_relaxed_tau     = tau;
+    sampling.spec_relaxed_entropy = ent;
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------------------------------------
@@ -534,6 +570,7 @@ void Engine::Impl::process(RequestState& rq) {
     sampling.frequency_penalty = rq.sampling.frequency_penalty;
     sampling.seed              = rq.sampling.seed;
     apply_draft_shape(sampling);
+    apply_spec_relaxed(sampling, options.speculative);
     runner_->set_sampling(sampling);
 
     // Session reuse.

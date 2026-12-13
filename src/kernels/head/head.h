@@ -63,6 +63,12 @@ struct SamplingConfig {
     // (so outputs stay exact). Defaults (1, 1) keep the unshaped proposal.
     float draft_temp_scale[8]  = {1, 1, 1, 1, 1, 1, 1, 1};
     float draft_cut[8]         = {1, 1, 1, 1, 1, 1, 1, 1};
+    // Opt-in FLy entropy-gated relaxed speculative verification (default 0 = strictly lossless).
+    // When spec_relaxed_tau > 0 and target distribution entropy H(p_i) >= spec_relaxed_entropy
+    // (in nats), high-uncertainty tokens relax acceptance by exp(tau) (sampling) or allow
+    // in-support drafts within logit margin tau of argmax (greedy). Low-entropy tokens stay exact.
+    float spec_relaxed_tau     = 0.0f;
+    float spec_relaxed_entropy = 1.2f;
 };
 
 // Workspace for sample() over at most `max_columns` (<= 16) columns.

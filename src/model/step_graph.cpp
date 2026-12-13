@@ -101,7 +101,7 @@ StepRunner::StepRunner(ModelRuntime& rt, bool use_graphs, bool mtp, bool logit_d
 
 void StepRunner::set_sampling(const k::SamplingConfig& config) {
     raw_greedy_ = !(config.temperature > 0.0f) && config.presence_penalty == 0.0f &&
-                  config.frequency_penalty == 0.0f;
+                  config.frequency_penalty == 0.0f && !(config.spec_relaxed_tau > 0.0f);
     k::SamplingConfig c = config;
     c.token_counts      = token_counts_;
     cudaStream_t s      = rt_.stream();

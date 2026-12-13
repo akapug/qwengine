@@ -72,6 +72,9 @@ struct SpeculativeOptions {
     // Upper bounds per source: MTP 1..3 drafts, prompt lookup 1..7 drafts. Zero = source maximum.
     std::uint32_t max_mtp_drafts    = 0;
     std::uint32_t max_lookup_drafts = 0;
+    // Opt-in FLy entropy-gated relaxed verification (0 = strictly lossless default).
+    float relaxed_tau     = 0.0F;
+    float relaxed_entropy = 1.2F;
 };
 
 struct EngineOptions {

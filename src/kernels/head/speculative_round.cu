@@ -64,7 +64,8 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_sampling_partial_to
     const SamplingConfig cfg = *config;
     const bool greedy        = !(cfg.temperature > 0.0f);
     const bool penalties     = cfg.presence_penalty != 0.0f || cfg.frequency_penalty != 0.0f;
-    if (greedy && !penalties) { return; }
+    const bool relaxed       = cfg.spec_relaxed_tau > 0.0f;
+    if (greedy && !penalties && !relaxed) { return; }
     if (tile == 0 && threadIdx.x == 0) {
         workspace.group_done[col] = 0;
         if (col == 0) { *workspace.speculative_finalize_count = 0; }
@@ -72,13 +73,13 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_sampling_partial_to
 
     const int warp          = static_cast<int>(threadIdx.x) >> 5;
     const int lane          = static_cast<int>(threadIdx.x) & 31;
-    const int cap           = greedy ? 1 : sampling_candidate_cap(cfg, token_domain);
+    const int cap           = (greedy && !relaxed) ? 1 : sampling_candidate_cap(cfg, token_domain);
     const std::int64_t base = static_cast<std::int64_t>(col) * physical_rows;
     const int tile_len      = (token_domain + num_tiles - 1) / num_tiles;
     const int t_begin       = tile * tile_len;
     const int t_end         = min(token_domain, t_begin + tile_len);
 
-    if (greedy) {
+    if (greedy && !relaxed) {
         __shared__ unsigned long long greedy_warp_keys[kSamplerBlock / 32];
         unsigned long long best = 0ull;
         for (int v = t_begin + static_cast<int>(threadIdx.x); v < t_end; v += kSamplerBlock) {
@@ -142,8 +143,9 @@ __launch_bounds__(kSamplerGroupBlock) __global__ void speculative_sampling_group
     const SamplingConfig cfg = *config;
     const bool greedy        = !(cfg.temperature > 0.0f);
     const bool penalties     = cfg.presence_penalty != 0.0f || cfg.frequency_penalty != 0.0f;
+    const bool relaxed       = cfg.spec_relaxed_tau > 0.0f;
 
-    if (greedy && !penalties) {
+    if (greedy && !penalties && !relaxed) {
         if (tid == 0 && col == 0) {
             int a = 0;
             while (a < extent && target_tokens[a] == drafts[a]) { ++a; }
@@ -159,9 +161,9 @@ __launch_bounds__(kSamplerGroupBlock) __global__ void speculative_sampling_group
     __shared__ int n_support;
     const int warp = tid >> 5;
     const int lane = tid & 31;
-    const int cap  = greedy ? 1 : sampling_candidate_cap(cfg, token_domain);
+    const int cap  = (greedy && !relaxed) ? 1 : sampling_candidate_cap(cfg, token_domain);
 
-    if (greedy) {
+    if (greedy && !relaxed) {
         __shared__ unsigned long long greedy_warp_keys[kSamplerGroupBlock / 32];
         unsigned long long best = 0ull;
         for (int t = tid; t < num_tiles; t += kSamplerGroupBlock) {
@@ -203,7 +205,7 @@ __launch_bounds__(kSamplerGroupBlock) __global__ void speculative_sampling_group
         __syncthreads();
     }
 
-    if (greedy) {
+    if (greedy && !relaxed) {
         if (tid == 0) {
             workspace.dist_idx[sampling_dist_offset(col, 0)] = cand_idx[0];
             workspace.group_done[col]                        = 0;
@@ -230,7 +232,13 @@ __launch_bounds__(kSamplerGroupBlock) __global__ void speculative_sampling_group
         return;
     }
 
-    sampling_normalize_support(cfg, cand_val, cand_idx, prob, &n_support, cap);
+    SamplingConfig norm_cfg = cfg;
+    if (greedy) {
+        norm_cfg.temperature = 1.0f;
+        norm_cfg.top_p       = 1.0f;
+        norm_cfg.min_p       = 0.0f;
+    }
+    sampling_normalize_support(norm_cfg, cand_val, cand_idx, prob, &n_support, cap);
 
     if (tid == 0) {
         workspace.dist_support[col] = n_support;
@@ -248,52 +256,105 @@ __launch_bounds__(kSamplerGroupBlock) __global__ void speculative_sampling_group
             const bool coupled = draft_dist != nullptr && draft_kind != nullptr && *draft_kind != 0;
             int a              = 0;
             int tstar          = 0;
-            for (int i = 0; i <= extent; ++i) {
-                const int n            = workspace.dist_support[i];
-                const int* dist_idx    = workspace.dist_idx + sampling_dist_offset(i, 0);
-                const float* dist_prob = workspace.dist_prob + sampling_dist_offset(i, 0);
-                if (i < extent) {
-                    const int d = drafts[i];
-                    float pd    = 0.0f;
-                    for (int j = 0; j < n; ++j) {
-                        if (dist_idx[j] == d) {
-                            pd = dist_prob[j];
-                            break;
+            if (greedy) {
+                // FLy entropy-gated relaxed greedy verification: exact argmax whenever
+                // H(p_i) < spec_relaxed_entropy; on high-entropy positions, accept an in-support
+                // draft whose target probability is within exp(-tau) of top-1 (logit gap <= tau).
+                const float ratio_min = expf(-cfg.spec_relaxed_tau);
+                for (int i = 0; i <= extent; ++i) {
+                    const int n            = workspace.dist_support[i];
+                    const int* dist_idx    = workspace.dist_idx + sampling_dist_offset(i, 0);
+                    const float* dist_prob = workspace.dist_prob + sampling_dist_offset(i, 0);
+                    if (i < extent) {
+                        const int d = drafts[i];
+                        if (d == dist_idx[0]) {
+                            a = i + 1;
+                            continue;
                         }
+                        float H = 0.0f;
+                        for (int j = 0; j < n; ++j) {
+                            const float pj = dist_prob[j];
+                            if (pj > 1e-12f) H -= pj * __logf(pj);
+                        }
+                        if (H >= cfg.spec_relaxed_entropy) {
+                            float pd = 0.0f;
+                            for (int j = 0; j < n; ++j) {
+                                if (dist_idx[j] == d) {
+                                    pd = dist_prob[j];
+                                    break;
+                                }
+                            }
+                            if (pd > 0.0f && pd >= dist_prob[0] * ratio_min) {
+                                a = i + 1;
+                                continue;
+                            }
+                        }
+                        tstar = dist_idx[0];
+                        break;
                     }
-                    // q(d) of the distribution the draft was drawn from; one-hot (q(d) = 1) for a
-                    // fixed draft, or when the stored distribution does not hold the draft.
-                    const DraftDistribution* q = nullptr;
-                    float qd                   = 1.0f;
-                    if (coupled) {
-                        const DraftDistribution& dd = draft_dist[i];
-                        const int q_n = dd.n < kDraftSupport ? dd.n : kDraftSupport;
-                        for (int j = 0; j < q_n; ++j) {
-                            if (dd.ids[j] == d && dd.probs[j] > 0.0f) {
-                                q  = &dd;
-                                qd = dd.probs[j];
+                    tstar = dist_idx[0];
+                }
+            } else {
+                const float relax_boost = relaxed ? expf(cfg.spec_relaxed_tau) : 1.0f;
+                for (int i = 0; i <= extent; ++i) {
+                    const int n            = workspace.dist_support[i];
+                    const int* dist_idx    = workspace.dist_idx + sampling_dist_offset(i, 0);
+                    const float* dist_prob = workspace.dist_prob + sampling_dist_offset(i, 0);
+                    if (i < extent) {
+                        const int d = drafts[i];
+                        float pd    = 0.0f;
+                        for (int j = 0; j < n; ++j) {
+                            if (dist_idx[j] == d) {
+                                pd = dist_prob[j];
                                 break;
                             }
                         }
+                        // q(d) of the distribution the draft was drawn from; one-hot (q(d) = 1)
+                        // for a fixed draft, or when the stored distribution does not hold the
+                        // draft.
+                        const DraftDistribution* q = nullptr;
+                        float qd                   = 1.0f;
+                        if (coupled) {
+                            const DraftDistribution& dd = draft_dist[i];
+                            const int q_n = dd.n < kDraftSupport ? dd.n : kDraftSupport;
+                            for (int j = 0; j < q_n; ++j) {
+                                if (dd.ids[j] == d && dd.probs[j] > 0.0f) {
+                                    q  = &dd;
+                                    qd = dd.probs[j];
+                                    break;
+                                }
+                            }
+                        }
+                        float accept_scale = 1.0f;
+                        if (relaxed && pd > 0.0f) {
+                            float H = 0.0f;
+                            for (int j = 0; j < n; ++j) {
+                                const float pj = dist_prob[j];
+                                if (pj > 1e-12f) H -= pj * __logf(pj);
+                            }
+                            if (H >= cfg.spec_relaxed_entropy) {
+                                accept_scale = relax_boost;
+                            }
+                        }
+                        const float u = sampling_uniform(cfg.seed, L + i + 1,
+                                                         kSamplePurposeSpeculativeAccept, 0u);
+                        if (u * qd < pd * accept_scale) {
+                            a = i + 1;
+                            continue;
+                        }
+                        const float ur = sampling_uniform(cfg.seed, L + i + 1,
+                                                          kSamplePurposeSpeculativeCorrection, 0u);
+                        tstar = q != nullptr
+                                    ? sampling_pick_residual(
+                                          dist_idx, dist_prob, n, q->ids, q->probs,
+                                          q->n < kDraftSupport ? q->n : kDraftSupport, ur)
+                                    : sampling_pick_from_support(dist_idx, dist_prob, n, d, ur);
+                        break;
                     }
-                    const float u =
-                        sampling_uniform(cfg.seed, L + i + 1, kSamplePurposeSpeculativeAccept, 0u);
-                    if (u * qd < pd) {
-                        a = i + 1;
-                        continue;
-                    }
-                    const float ur = sampling_uniform(cfg.seed, L + i + 1,
-                                                      kSamplePurposeSpeculativeCorrection, 0u);
-                    tstar = q != nullptr
-                                ? sampling_pick_residual(dist_idx, dist_prob, n, q->ids, q->probs,
-                                                         q->n < kDraftSupport ? q->n : kDraftSupport,
-                                                         ur)
-                                : sampling_pick_from_support(dist_idx, dist_prob, n, d, ur);
-                    break;
+                    const float u = sampling_uniform(cfg.seed, L + extent + 1,
+                                                     kSamplePurposeSpeculativeBonus, 0u);
+                    tstar = sampling_pick_from_support(dist_idx, dist_prob, n, -1, u);
                 }
-                const float u =
-                    sampling_uniform(cfg.seed, L + extent + 1, kSamplePurposeSpeculativeBonus, 0u);
-                tstar = sampling_pick_from_support(dist_idx, dist_prob, n, -1, u);
             }
             speculative_store_accept_result(drafts, k, a, tstar, length, anchor, licensed_tokens,
                                             licensed_count, accepted, cfg);

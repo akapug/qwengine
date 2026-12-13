@@ -116,6 +116,20 @@ bool parse_engine_flag(std::string_view arg, const RequireValue& value, EngineOp
         options.prefill_chunk = parse_u32(value("--prefill-chunk"), "prefill-chunk");
     } else if (arg == "--spec") {
         options.speculative.backend = parse_spec_backend(value("--spec"));
+    } else if (arg == "--spec-relaxed") {
+        const std::string raw(value("--spec-relaxed"));
+        const std::size_t slash = raw.find('/');
+        if (slash == std::string::npos) {
+            options.speculative.relaxed_tau =
+                parse_float_in(raw.c_str(), "spec-relaxed", 0.0F, 5.0F);
+        } else {
+            const std::string tau_s = raw.substr(0, slash);
+            const std::string ent_s = raw.substr(slash + 1);
+            options.speculative.relaxed_tau =
+                parse_float_in(tau_s.c_str(), "spec-relaxed tau", 0.0F, 5.0F);
+            options.speculative.relaxed_entropy =
+                parse_float_in(ent_s.c_str(), "spec-relaxed entropy", 0.0F, 10.0F);
+        }
     } else if (arg == "--kv") {
         options.kv_cache = parse_kv_storage(value("--kv"));
     } else if (arg == "--dense") {
@@ -185,6 +199,7 @@ std::string engine_flags_usage() {
            "  --ctx N                   max context tokens (default 131072)\n"
            "  --prefill-chunk N         prefill chunk tokens, multiple of 8 (default 4096)\n"
            "  --spec auto|mtp|dflash|lookup|none  speculative decoding source (default auto)\n"
+           "  --spec-relaxed TAU[/H]    opt-in FLy entropy-gated relaxed verify (0=lossless default; e.g. 0.5/1.2)\n"
            "  --kv k8v8|k8v4|k4v4|bf16  KV cache storage (default k8v8)\n"
            "  --dense fp8|bf16          dense weights (bf16 = validation mode; default fp8)\n"
            "  --no-cuda-graph           eager decode steps\n"

@@ -981,6 +981,102 @@ void test_ple_async_prefetch_wait() {
     std::cout << "  ple_async_prefetch_wait (FP8 + INT4, T=8): BIT-EXACT\n";
 }
 
+void test_speculative_accept_fly_relaxed() {
+    constexpr int kDomain = 512;
+    constexpr int kDrafts = 2;
+    constexpr int kCols   = kDrafts + 1;
+    // Column 0: low-entropy peaked distribution (tok 10 = 10.0, tok 11 = 9.7, rest = 0.0)
+    //   H ~= 0.68 nats < 1.2 -> MUST stay strictly exact even when tau=1.0!
+    // Column 1: high-entropy flat top-10 distribution (toks 20..29 around 5.0..4.7, rest = -5.0)
+    //   H ~= 2.28 nats >= 1.2 -> tau=0.6 accepts close runner-up tok 21 in greedy mode!
+    // Column 2: bonus column (tok 30 = 10.0).
+    std::vector<float> h_logits(std::size_t(kCols) * dims::kVocab, -20.0f);
+    for (int v = 0; v < kDomain; ++v) h_logits[std::size_t(v)] = 0.0f;
+    h_logits[10] = 10.0f;
+    h_logits[11] = 9.7f;  // gap 0.3 <= tau=0.6, but low entropy!
+
+    float* col1 = h_logits.data() + dims::kVocab;
+    for (int v = 0; v < kDomain; ++v) col1[v] = -5.0f;
+    for (int j = 0; j < 10; ++j) col1[20 + j] = 5.0f - 0.04f * float(j);
+    // col1[20] = 5.0, col1[21] = 4.96 (gap 0.04 <= 0.6), H ~= 2.29 nats.
+
+    float* col2 = h_logits.data() + 2 * dims::kVocab;
+    col2[30]    = 10.0f;
+
+    DeviceBuffer d_logits(h_logits.size() * sizeof(float));
+    CUDA_CHECK(cudaMemcpy(d_logits.p, h_logits.data(), d_logits.bytes, cudaMemcpyHostToDevice));
+    DeviceBuffer d_target(sizeof(int32_t) * kCols);
+    DeviceBuffer d_drafts(sizeof(int32_t) * kDrafts);
+    DeviceBuffer d_extent(sizeof(int32_t));
+    DeviceBuffer d_length(sizeof(int32_t));
+    DeviceBuffer d_anchor(sizeof(int32_t));
+    DeviceBuffer d_lic(sizeof(int32_t) * kCols);
+    DeviceBuffer d_lic_n(sizeof(int32_t));
+    DeviceBuffer d_acc(sizeof(int32_t));
+    DeviceBuffer d_cfg(sizeof(SamplingConfig));
+    const std::size_t ws_bytes = speculative_accept_workspace_bytes(kDomain, kDrafts);
+    DeviceBuffer d_ws(ws_bytes);
+
+    auto run_case = [&](int32_t d0, int32_t d1, float temp, float tau, float ent) {
+        int32_t drafts[2] = {d0, d1};
+        int32_t target[3] = {10, 20, 30};
+        int32_t ext = 2, len = 100, anc = 0;
+        CUDA_CHECK(cudaMemcpy(d_target.p, target, sizeof(target), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_drafts.p, drafts, sizeof(drafts), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_extent.p, &ext, sizeof(ext), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_length.p, &len, sizeof(len), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_anchor.p, &anc, sizeof(anc), cudaMemcpyHostToDevice));
+        SamplingConfig cfg{};
+        cfg.temperature          = temp;
+        cfg.top_k                = 20;
+        cfg.top_p                = 1.0f;
+        cfg.seed                 = 42ULL;
+        cfg.spec_relaxed_tau     = tau;
+        cfg.spec_relaxed_entropy = ent;
+        CUDA_CHECK(cudaMemcpy(d_cfg.p, &cfg, sizeof(cfg), cudaMemcpyHostToDevice));
+        speculative_accept(static_cast<const int32_t*>(d_target.p),
+                           static_cast<const float*>(d_logits.p),
+                           static_cast<const int32_t*>(d_drafts.p),
+                           static_cast<const int32_t*>(d_extent.p), kDrafts, kDomain,
+                           static_cast<const SamplingConfig*>(d_cfg.p),
+                           static_cast<int32_t*>(d_length.p), static_cast<int32_t*>(d_anchor.p),
+                           static_cast<int32_t*>(d_lic.p), static_cast<int32_t*>(d_lic_n.p),
+                           static_cast<int32_t*>(d_acc.p), d_ws.p, d_ws.bytes, nullptr);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        int32_t acc = -1;
+        int32_t lic[3] = {};
+        CUDA_CHECK(cudaMemcpy(&acc, d_acc.p, sizeof(acc), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(lic, d_lic.p, sizeof(lic), cudaMemcpyDeviceToHost));
+        return std::pair<int32_t, int32_t>{acc, lic[acc]};
+    };
+
+    // 1. Greedy lossless (tau=0): draft=[10, 21] rejects col 1 -> acc=1, terminal=20.
+    auto r1 = run_case(10, 21, 0.0f, 0.0f, 1.2f);
+    require(r1.first == 1 && r1.second == 20, "FLy lossless greedy should reject col 1");
+
+    // 2. Greedy relaxed (tau=0.6, H>=1.2): draft=[10, 21] accepts col 1 (high H, gap=0.04) -> acc=2, bonus=30.
+    auto r2 = run_case(10, 21, 0.0f, 0.6f, 1.2f);
+    require(r2.first == 2 && r2.second == 30, "FLy relaxed greedy should accept high-H close draft");
+
+    // 3. Entropy gate protects low-entropy col 0: draft=[11, 20] has gap=0.3 <= 0.6,
+    //    but H(col 0) ~= 0.68 < 1.2 -> MUST reject col 0 -> acc=0, terminal=10!
+    auto r3 = run_case(11, 20, 0.0f, 0.6f, 1.2f);
+    require(r3.first == 0 && r3.second == 10, "FLy entropy gate must keep low-H col 0 strictly exact");
+
+    // 4. Out-of-support draft on high-H col 1 (tok 99) MUST still be rejected even with large tau!
+    auto r4 = run_case(10, 99, 0.0f, 2.0f, 1.2f);
+    require(r4.first == 1 && r4.second == 20, "FLy must never accept out-of-support token");
+
+    // 5. Sampled mode (temp=1.0): tau=0 vs tau=2.0 on high-H col 1 (tok 21 has p ~= 0.105):
+    //    with tau=2.0 (boost e^2 ~= 7.39), p*boost ~= 0.78 > u -> higher acceptance, while low-H col 0
+    //    stays identical to tau=0 when drafts=[11, 20].
+    auto s_exact = run_case(11, 20, 1.0f, 0.0f, 1.2f);
+    auto s_relax = run_case(11, 20, 1.0f, 2.0f, 1.2f);
+    require(s_exact == s_relax, "FLy sampled mode must stay bit-exact on low-H col 0");
+
+    std::cout << "  speculative_accept FLy entropy-gated relaxation ok\n";
+}
+
 }  // namespace
 
 int main() {
@@ -996,6 +1092,7 @@ int main() {
     test_int8_a8w8_and_gr();
     test_int8_h64_all_paths();
     test_ple_async_prefetch_wait();
+    test_speculative_accept_fly_relaxed();
     std::cout << "PASS\n";
     return 0;
 }
