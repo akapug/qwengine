@@ -12,6 +12,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <stdexcept>
 
 namespace qwengine::kernels {
@@ -1269,6 +1270,264 @@ void dflash_select_candidates(const float* topk_vals, const std::int32_t* topk_i
     dflash_select_candidates_kernel<<<1, 256, 0, stream>>>(
         topk_vals, topk_ids, g_proj, pred_cb, succ_cb, anchor_dev, frontier_dev, seq_dev, config,
         slots, drafts_out, dists_out, slot_base);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+// ---------------------------------------------------------------------------
+// 9. Per-row-scale2 NVFP4 quantization + register-direct B=8 DFlash2 MLP
+
+namespace {
+
+template <bool InterleaveHalf>
+__global__ void dflash_quant_nvfp4_row_kernel(const __nv_bfloat16* __restrict__ src, int N, int K,
+                                              std::uint8_t* __restrict__ codes,
+                                              std::uint8_t* __restrict__ scales,
+                                              float* __restrict__ row_scale2) {
+    const int dst_row = static_cast<int>(blockIdx.x);
+    if (dst_row >= N) return;
+    const int src_row = InterleaveHalf ? ((dst_row & 1) ? (N / 2 + (dst_row >> 1)) : (dst_row >> 1))
+                                       : dst_row;
+    const int tid             = static_cast<int>(threadIdx.x);
+    const int nblk            = K / 16;
+    const __nv_bfloat16* srow = src + static_cast<std::size_t>(src_row) * K;
+
+    float rmax = 0.0f;
+    for (int b = tid; b < nblk; b += static_cast<int>(blockDim.x)) {
+        const uint4 q0           = *reinterpret_cast<const uint4*>(srow + b * 16 + 0);
+        const uint4 q1           = *reinterpret_cast<const uint4*>(srow + b * 16 + 8);
+        const std::uint32_t w[8] = {q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w};
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float2 f = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w[i]));
+            rmax           = fmaxf(rmax, fmaxf(fabsf(f.x), fabsf(f.y)));
+        }
+    }
+    __shared__ float smax[4];
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) rmax = fmaxf(rmax, __shfl_xor_sync(0xffffffffu, rmax, o));
+    if (lane == 0) smax[warp] = rmax;
+    __syncthreads();
+    const float row_max = fmaxf(fmaxf(smax[0], smax[1]), fmaxf(smax[2], smax[3]));
+    const float s2      = row_max > 0.0f ? (row_max / (6.0f * 448.0f)) : 0.0f;
+    if (tid == 0) row_scale2[dst_row] = s2;
+
+    std::uint8_t* crow  = codes + static_cast<std::size_t>(dst_row) * (K / 2);
+    std::uint8_t* scrow = scales + static_cast<std::size_t>(dst_row) * (K / 16);
+    for (int b = tid; b < nblk; b += static_cast<int>(blockDim.x)) {
+        const uint4 q0           = *reinterpret_cast<const uint4*>(srow + b * 16 + 0);
+        const uint4 q1           = *reinterpret_cast<const uint4*>(srow + b * 16 + 8);
+        const std::uint32_t w[8] = {q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w};
+        float v[16];
+        float bmax = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float2 f = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w[i]));
+            v[2 * i]       = f.x;
+            v[2 * i + 1]   = f.y;
+            bmax           = fmaxf(bmax, fmaxf(fabsf(f.x), fabsf(f.y)));
+        }
+        const float raw_sc       = (s2 > 0.0f) ? (bmax / (6.0f * s2)) : 0.0f;
+        const std::uint8_t sc_u8 = __nv_cvt_float_to_fp8(raw_sc, __NV_SATFINITE, __NV_E4M3);
+        scrow[b]                 = sc_u8;
+        __nv_fp8_e4m3 sc_fp8;
+        sc_fp8.__x      = sc_u8;
+        const float eff = static_cast<float>(sc_fp8) * s2;
+        const float inv = eff > 0.0f ? (1.0f / eff) : 0.0f;
+        std::uint8_t packed[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            packed[i] = quant_e2m1_pair(v[2 * i] * inv, v[2 * i + 1] * inv);
+        }
+        uint2 out2;
+        std::memcpy(&out2, packed, 8);
+        *reinterpret_cast<uint2*>(crow + b * 8) = out2;
+    }
+}
+
+__device__ __forceinline__ uint4 df_ld_nvfp4_u4(const void* p) {
+    uint4 v;
+    asm volatile("ld.global.nc.L1::no_allocate.L2::256B.v4.u32 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "l"(p));
+    return v;
+}
+
+__device__ __forceinline__ std::uint16_t df_ld_nvfp4_s2(const void* p) {
+    std::uint16_t v;
+    asm volatile("ld.global.nc.u16 %0, [%1];" : "=h"(v) : "l"(p));
+    return v;
+}
+
+struct DfNvfp4Chunk {
+    uint4 q;
+    std::uint16_t s;
+};
+
+struct DfNvfp4Frag {
+    DfNvfp4Chunk r0, r1;
+    std::uint32_t x[16];
+};
+
+__device__ __forceinline__ void df_decode_and_mma(const DfNvfp4Frag& f, float (&d)[4]) {
+    const std::uint32_t s0_raw = f16x2_from_e4m3x2(f.r0.s);
+    const float2 s0f           = __half22float2(*reinterpret_cast<const __half2*>(&s0_raw));
+    const __nv_bfloat162 s0_lo = __float2bfloat162_rn(s0f.x);
+    const __nv_bfloat162 s0_hi = __float2bfloat162_rn(s0f.y);
+
+    const std::uint32_t s1_raw = f16x2_from_e4m3x2(f.r1.s);
+    const float2 s1f           = __half22float2(*reinterpret_cast<const __half2*>(&s1_raw));
+    const __nv_bfloat162 s1_lo = __float2bfloat162_rn(s1f.x);
+    const __nv_bfloat162 s1_hi = __float2bfloat162_rn(s1f.y);
+
+    const std::uint32_t w0[4] = {f.r0.q.x, f.r0.q.y, f.r0.q.z, f.r0.q.w};
+    const std::uint32_t w1[4] = {f.r1.q.x, f.r1.q.y, f.r1.q.z, f.r1.q.w};
+#pragma unroll
+    for (int w = 0; w < 4; ++w) {
+        std::uint32_t a[4], b[4];
+        bf16x2_from_e2m1x4(w0[w], a);
+        bf16x2_from_e2m1x4(w1[w], b);
+        const __nv_bfloat162 sc0 = w < 2 ? s0_lo : s0_hi;
+        const __nv_bfloat162 sc1 = w < 2 ? s1_lo : s1_hi;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const __nv_bfloat162 ca = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&a[i]), sc0);
+            const __nv_bfloat162 cb = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&b[i]), sc1);
+            a[i]                    = *reinterpret_cast<const std::uint32_t*>(&ca);
+            b[i]                    = *reinterpret_cast<const std::uint32_t*>(&cb);
+        }
+        mma_bf16(d[0], d[1], d[2], d[3], a[0], b[0], a[1], b[1], f.x[4 * w + 0], f.x[4 * w + 1]);
+        mma_bf16(d[0], d[1], d[2], d[3], a[2], b[2], a[3], b[3], f.x[4 * w + 2], f.x[4 * w + 3]);
+    }
+}
+
+template <int K, int WARPS, bool SwiGlu>
+__global__ __launch_bounds__(WARPS * 32, 6) void dflash_nvfp4_b8_kernel(
+    const __nv_bfloat16* __restrict__ x, const std::uint8_t* __restrict__ codes,
+    const std::uint8_t* __restrict__ scales, const float* __restrict__ row_scale2, int N,
+    __nv_bfloat16* __restrict__ out) {
+    constexpr int CB    = K / 2;
+    constexpr int SB    = K / 16;
+    constexpr int ITERS = (K / 128) / WARPS;
+    static_assert((K / 128) % WARPS == 0);
+
+    __shared__ float red[WARPS][32][4];
+    const int tile = static_cast<int>(blockIdx.x);
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int g    = lane >> 2;
+    const int t    = lane & 3;
+
+    const int row0            = tile * 16 + g;
+    const std::uint8_t* w0    = codes + static_cast<std::size_t>(row0) * CB;
+    const std::uint8_t* ws0   = scales + static_cast<std::size_t>(row0) * SB;
+    const __nv_bfloat16* xrow = x + static_cast<std::size_t>(g) * K;
+
+    auto load_f = [&](DfNvfp4Frag& f, int c) {
+        f.r0.q          = df_ld_nvfp4_u4(w0 + 16 * c);
+        f.r0.s          = df_ld_nvfp4_s2(ws0 + 2 * c);
+        f.r1.q          = df_ld_nvfp4_u4(w0 + 8 * CB + 16 * c);
+        f.r1.s          = df_ld_nvfp4_s2(ws0 + 8 * SB + 2 * c);
+        const uint4* xp = reinterpret_cast<const uint4*>(xrow + 32 * c);
+#pragma unroll
+        for (int v = 0; v < 4; ++v) {
+            const uint4 q  = xp[v];
+            f.x[4 * v + 0] = q.x;
+            f.x[4 * v + 1] = q.y;
+            f.x[4 * v + 2] = q.z;
+            f.x[4 * v + 3] = q.w;
+        }
+    };
+
+    DfNvfp4Frag nxt;
+    load_f(nxt, 4 * warp + t);
+    float d[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+    for (int it = 0; it < ITERS; ++it) {
+        const DfNvfp4Frag cur = nxt;
+        if (it + 1 < ITERS) load_f(nxt, 4 * (warp + (it + 1) * WARPS) + t);
+        df_decode_and_mma(cur, d);
+    }
+
+    const float sc0    = __ldg(row_scale2 + row0);
+    const float sc1    = __ldg(row_scale2 + row0 + 8);
+    red[warp][lane][0] = d[0] * sc0;
+    red[warp][lane][1] = d[1] * sc0;
+    red[warp][lane][2] = d[2] * sc1;
+    red[warp][lane][3] = d[3] * sc1;
+    __syncthreads();
+
+    if (warp != 0) return;
+    float s[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+    for (int w = 0; w < WARPS; ++w) {
+        s[0] += red[w][lane][0];
+        s[1] += red[w][lane][1];
+        s[2] += red[w][lane][2];
+        s[3] += red[w][lane][3];
+    }
+
+    if constexpr (SwiGlu) {
+        const float u0 = __shfl_xor_sync(0xffffffffu, s[0], 4);
+        const float u1 = __shfl_xor_sync(0xffffffffu, s[1], 4);
+        const float u2 = __shfl_xor_sync(0xffffffffu, s[2], 4);
+        const float u3 = __shfl_xor_sync(0xffffffffu, s[3], 4);
+        if ((g & 1) == 0) {
+            const int out_n = N >> 1;
+            const int col0  = tile * 8 + (g >> 1);
+            const int col1  = col0 + 4;
+            const int tok0  = 2 * t;
+            const int tok1  = tok0 + 1;
+            auto swiglu     = [](float gate, float up) {
+                return __float2bfloat16_rn((gate / (1.0f + expf(-gate))) * up);
+            };
+            out[static_cast<std::size_t>(tok0) * out_n + col0] = swiglu(s[0], u0);
+            out[static_cast<std::size_t>(tok1) * out_n + col0] = swiglu(s[1], u1);
+            out[static_cast<std::size_t>(tok0) * out_n + col1] = swiglu(s[2], u2);
+            out[static_cast<std::size_t>(tok1) * out_n + col1] = swiglu(s[3], u3);
+        }
+    } else {
+        const int tok0                                = 2 * t;
+        const int tok1                                = tok0 + 1;
+        out[static_cast<std::size_t>(tok0) * N + row0]     = __float2bfloat16_rn(s[0]);
+        out[static_cast<std::size_t>(tok1) * N + row0]     = __float2bfloat16_rn(s[1]);
+        out[static_cast<std::size_t>(tok0) * N + row0 + 8] = __float2bfloat16_rn(s[2]);
+        out[static_cast<std::size_t>(tok1) * N + row0 + 8] = __float2bfloat16_rn(s[3]);
+    }
+}
+
+}  // namespace
+
+void dflash_quantize_bf16_to_nvfp4(const __nv_bfloat16* src, std::int32_t n, std::int32_t k,
+                                   bool interleave_half, std::uint8_t* codes,
+                                   std::uint8_t* scales, float* row_scale2, cudaStream_t stream) {
+    if (n <= 0 || k <= 0 || (k % 16) != 0) {
+        throw std::invalid_argument("dflash_quantize_bf16_to_nvfp4: invalid dimensions");
+    }
+    if (interleave_half) {
+        if ((n % 2) != 0) throw std::invalid_argument("dflash_quantize_bf16_to_nvfp4: odd N");
+        dflash_quant_nvfp4_row_kernel<true><<<dim3(unsigned(n)), 128, 0, stream>>>(
+            src, n, k, codes, scales, row_scale2);
+    } else {
+        dflash_quant_nvfp4_row_kernel<false><<<dim3(unsigned(n)), 128, 0, stream>>>(
+            src, n, k, codes, scales, row_scale2);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void dflash_mlp_nvfp4(const __nv_bfloat16* x, const std::uint8_t* gu_codes,
+                      const std::uint8_t* gu_scales, const float* gu_s2,
+                      const std::uint8_t* dn_codes, const std::uint8_t* dn_scales,
+                      const float* dn_s2, __nv_bfloat16* mid_h, __nv_bfloat16* out,
+                      cudaStream_t stream) {
+    constexpr int H = kDflashHidden;  // 2048
+    constexpr int I = 6144;
+    dflash_nvfp4_b8_kernel<H, 4, true><<<dim3(unsigned((2 * I) / 16)), 128, 0, stream>>>(
+        x, gu_codes, gu_scales, gu_s2, 2 * I, mid_h);
+    CUDA_CHECK(cudaGetLastError());
+    dflash_nvfp4_b8_kernel<I, 4, false><<<dim3(unsigned(H / 16)), 128, 0, stream>>>(
+        mid_h, dn_codes, dn_scales, dn_s2, H, out);
     CUDA_CHECK(cudaGetLastError());
 }
 

@@ -303,12 +303,20 @@ void profile_step_breakdown(ModelRuntime& rt, int32_t T, int iters) {
                                            B, ws.dflash_conv_in, s);
                 });
                 us["25_df_mlp_x5"] += timer.measure_us(s, [&] {
-                    k::linear_fp8(ws.dflash_conv_in, B, fp8(L.gate_up_proj),
-                                  k::linear_swiglu(ws.dflash_mlp_h), ws.linear_ws,
-                                  ws.linear_ws_bytes, s, rt.options().fp8_path);
-                    k::linear_fp8(ws.dflash_mlp_h, B, fp8(L.down_proj),
-                                  k::linear_store_bf16(ws.dflash_sub_out), ws.linear_ws,
-                                  ws.linear_ws_bytes, s, rt.options().fp8_path);
+                    if (L.gate_up_nvfp4.codes != nullptr && L.down_nvfp4.codes != nullptr) {
+                        k::dflash_mlp_nvfp4(ws.dflash_conv_in, L.gate_up_nvfp4.codes,
+                                            L.gate_up_nvfp4.scales, L.gate_up_nvfp4.row_scale2,
+                                            L.down_nvfp4.codes, L.down_nvfp4.scales,
+                                            L.down_nvfp4.row_scale2, ws.dflash_mlp_h,
+                                            ws.dflash_sub_out, s);
+                    } else {
+                        k::linear_fp8(ws.dflash_conv_in, B, fp8(L.gate_up_proj),
+                                      k::linear_swiglu(ws.dflash_mlp_h), ws.linear_ws,
+                                      ws.linear_ws_bytes, s, rt.options().fp8_path);
+                        k::linear_fp8(ws.dflash_mlp_h, B, fp8(L.down_proj),
+                                      k::linear_store_bf16(ws.dflash_sub_out), ws.linear_ws,
+                                      ws.linear_ws_bytes, s, rt.options().fp8_path);
+                    }
                     const bool last = (l + 1 == k::kDflashLayers);
                     k::dflash_conv_finish_add_rmsnorm(
                         ws.dflash_sub_out, ws.dflash_conv_proj, L.mlp_conv.base_kernel, ws.dflash_x,

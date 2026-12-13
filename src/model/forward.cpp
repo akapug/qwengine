@@ -785,8 +785,14 @@ void Forward::dflash_draft_block(const int32_t* anchor_dev, const int32_t* pos0_
               k::linear_store_bf16(ws.dflash_conv_proj), s);
         k::dflash_conv_prepare(ws.dflash_n, ws.dflash_conv_proj, L.mlp_conv.base_kernel, B,
                                ws.dflash_conv_in, s);
-        dense(ws.dflash_conv_in, B, L.gate_up_proj, k::linear_swiglu(ws.dflash_mlp_h), s);
-        dense(ws.dflash_mlp_h, B, L.down_proj, k::linear_store_bf16(ws.dflash_sub_out), s);
+        if (!ctx_.dense_bf16 && L.gate_up_nvfp4.codes != nullptr && L.down_nvfp4.codes != nullptr) {
+            k::dflash_mlp_nvfp4(ws.dflash_conv_in, L.gate_up_nvfp4.codes, L.gate_up_nvfp4.scales,
+                                L.gate_up_nvfp4.row_scale2, L.down_nvfp4.codes, L.down_nvfp4.scales,
+                                L.down_nvfp4.row_scale2, ws.dflash_mlp_h, ws.dflash_sub_out, s);
+        } else {
+            dense(ws.dflash_conv_in, B, L.gate_up_proj, k::linear_swiglu(ws.dflash_mlp_h), s);
+            dense(ws.dflash_mlp_h, B, L.down_proj, k::linear_store_bf16(ws.dflash_sub_out), s);
+        }
         const bool last_layer          = (l + 1 == k::kDflashLayers);
         const __nv_bfloat16* next_norm = last_layer ? df.norm() : df.layer(l + 1).input_layernorm;
         k::dflash_conv_finish_add_rmsnorm(ws.dflash_sub_out, ws.dflash_conv_proj,

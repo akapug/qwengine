@@ -45,6 +45,14 @@ struct DFlashConvWeights {
     Fp8Weight kernel_projection;                 // [512, 2048]
 };
 
+struct DFlashNvfp4Weight {
+    const std::uint8_t* codes  = nullptr;  // [n, k / 2] E2M1 packed
+    const std::uint8_t* scales = nullptr;  // [n, k / 16] E4M3 block-16 scales
+    const float* row_scale2    = nullptr;  // [n] per-row FP32 scale_2
+    std::int32_t n             = 0;
+    std::int32_t k             = 0;
+};
+
 struct DFlashLayerWeights {
     const __nv_bfloat16* input_layernorm          = nullptr;  // BF16 [2048]
     const __nv_bfloat16* post_attention_layernorm = nullptr;  // BF16 [2048]
@@ -55,8 +63,10 @@ struct DFlashLayerWeights {
     Fp8Weight qkv_proj;      // [2560, 2048] = q [2048] | k [256] | v [256]
     Fp8Weight kv_proj;       // [512, 2048] zero-copy view into rows 2048..2559 of qkv_proj
     Fp8Weight o_proj;        // [2048, 2048]
-    Fp8Weight gate_up_proj;  // [12288, 2048] = gate [6144] | up [6144]
-    Fp8Weight down_proj;     // [2048, 6144]
+    Fp8Weight gate_up_proj;  // [12288, 2048] = gate [6144] | up [6144] (null when MLP is NVFP4)
+    Fp8Weight down_proj;     // [2048, 6144] (null when MLP is NVFP4)
+    DFlashNvfp4Weight gate_up_nvfp4;
+    DFlashNvfp4Weight down_nvfp4;
 };
 
 struct DFlashSelectorWeights {

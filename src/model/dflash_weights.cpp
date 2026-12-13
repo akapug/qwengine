@@ -89,16 +89,20 @@ DFlashConfig parse_config(const std::filesystem::path& dir) {
 }
 
 struct PlanItem {
-    bool is_fp8 = false;
-    std::int32_t n = 0;
-    std::int32_t k = 0;
+    bool is_fp8            = false;
+    bool is_nvfp4          = false;
+    bool interleave_half   = false;
+    std::int32_t n         = 0;
+    std::int32_t k         = 0;
     std::vector<std::string> srcs;
     std::uint64_t code_off  = 0;
     std::uint64_t scale_off = 0;
+    std::uint64_t s2_off    = 0;
     std::uint64_t bf16_off  = 0;
-    Fp8Weight* fp8_dst      = nullptr;
-    const __nv_bfloat16** ptr_dst = nullptr;
-    Bf16Weight* bf16_dst    = nullptr;
+    Fp8Weight* fp8_dst             = nullptr;
+    DFlashNvfp4Weight* nvfp4_dst   = nullptr;
+    const __nv_bfloat16** ptr_dst  = nullptr;
+    Bf16Weight* bf16_dst           = nullptr;
 };
 
 void read_bf16_concat(const SafetensorsModel& model, const std::vector<std::string>& srcs,
@@ -145,6 +149,24 @@ DFlashWeights DFlashWeights::load(const std::filesystem::path& dflash_dir, cudaS
         return off;
     };
 
+    const bool use_nvfp4_mlp = !dense_bf16 && [] {
+        const char* env = std::getenv("QWENGINE_DFLASH_FP4");
+        return env == nullptr || std::atoi(env) != 0;
+    }();
+    auto add_nvfp4 = [&](DFlashNvfp4Weight* dst, std::int32_t n, std::int32_t k,
+                         bool interleave_half, std::vector<std::string> srcs) {
+        PlanItem it;
+        it.is_nvfp4        = true;
+        it.interleave_half = interleave_half;
+        it.n               = n;
+        it.k               = k;
+        it.srcs            = std::move(srcs);
+        it.code_off        = alloc_fp8(std::uint64_t(n) * std::uint64_t(k / 2));
+        it.scale_off       = alloc_fp8(std::uint64_t(n) * std::uint64_t(k / 16));
+        it.s2_off          = alloc_fp8(std::uint64_t(n) * sizeof(float));
+        it.nvfp4_dst       = dst;
+        plan.push_back(std::move(it));
+    };
     auto add_fp8 = [&](Fp8Weight* dst, std::int32_t n, std::int32_t k,
                        std::vector<std::string> srcs) {
         PlanItem it;
@@ -204,8 +226,15 @@ DFlashWeights DFlashWeights::load(const std::filesystem::path& dflash_dir, cudaS
                 {p + "self_attn.q_proj.weight", p + "self_attn.k_proj.weight",
                  p + "self_attn.v_proj.weight"});
         add_fp8(&L.o_proj, H, H, {p + "self_attn.o_proj.weight"});
-        add_fp8(&L.gate_up_proj, 2 * I, H, {p + "mlp.gate_proj.weight", p + "mlp.up_proj.weight"});
-        add_fp8(&L.down_proj, H, I, {p + "mlp.down_proj.weight"});
+        if (use_nvfp4_mlp) {
+            add_nvfp4(&L.gate_up_nvfp4, 2 * I, H, true,
+                      {p + "mlp.gate_proj.weight", p + "mlp.up_proj.weight"});
+            add_nvfp4(&L.down_nvfp4, H, I, false, {p + "mlp.down_proj.weight"});
+        } else {
+            add_fp8(&L.gate_up_proj, 2 * I, H,
+                    {p + "mlp.gate_proj.weight", p + "mlp.up_proj.weight"});
+            add_fp8(&L.down_proj, H, I, {p + "mlp.down_proj.weight"});
+        }
     }
 
     add_bf16_mat(&w.selector_.hidden_projection, kernels::kDflashSelectorRank, H,
@@ -258,7 +287,20 @@ DFlashWeights DFlashWeights::load(const std::filesystem::path& dflash_dir, cudaS
         auto* h_ptr              = static_cast<std::uint16_t*>(h_stage.data());
         read_bf16_concat(sf, it.srcs, elems, h_ptr, w.bytes_read_);
 
-        if (it.is_fp8) {
+        if (it.is_nvfp4) {
+            auto* d_src = static_cast<__nv_bfloat16*>(d_stage.p);
+            CUDA_CHECK(cudaMemcpyAsync(d_src, h_ptr, bytes, cudaMemcpyHostToDevice, stream));
+            auto* codes  = fp8_base + it.code_off;
+            auto* scales = fp8_base + it.scale_off;
+            auto* s2     = reinterpret_cast<float*>(fp8_base + it.s2_off);
+            kernels::dflash_quantize_bf16_to_nvfp4(d_src, it.n, it.k, it.interleave_half, codes,
+                                                   scales, s2, stream);
+            it.nvfp4_dst->codes      = codes;
+            it.nvfp4_dst->scales     = scales;
+            it.nvfp4_dst->row_scale2 = s2;
+            it.nvfp4_dst->n          = it.n;
+            it.nvfp4_dst->k          = it.k;
+        } else if (it.is_fp8) {
             auto* d_src = dense_bf16 ? reinterpret_cast<__nv_bfloat16*>(bf16_base + it.bf16_off)
                                      : static_cast<__nv_bfloat16*>(d_stage.p);
             CUDA_CHECK(cudaMemcpyAsync(d_src, h_ptr, bytes, cudaMemcpyHostToDevice, stream));
@@ -315,9 +357,10 @@ DFlashWeights DFlashWeights::load(const std::filesystem::path& dflash_dir, cudaS
 
     const double secs =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    spdlog::info("loaded DFlash2 ({}) in {:.2f}s: {:.1f} MiB VRAM (fp8 {:.1f} + bf16 {:.1f}, "
+    spdlog::info("loaded DFlash2 ({}) in {:.2f}s: {:.1f} MiB VRAM ({} {:.1f} + bf16 {:.1f}, "
                  "codebooks {}), taps=[{},{},{},{},{}], block={}, window={}, causal={}",
                  dflash_dir.filename().string(), secs, double(w.vram_bytes()) / double(1 << 20),
+                 use_nvfp4_mlp ? "fp8+nvfp4" : "fp8",
                  double(w.fp8_.bytes) / double(1 << 20), double(w.bf16_.bytes) / double(1 << 20),
                  w.codebooks_in_vram() ? "vram" : "host 242.5 MiB",
                  w.cfg_.target_layer_ids[0], w.cfg_.target_layer_ids[1], w.cfg_.target_layer_ids[2],
