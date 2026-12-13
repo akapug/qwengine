@@ -153,7 +153,7 @@ void linear_fp8(const __nv_bfloat16* x, std::int32_t tokens, const Fp8RowWeight&
             } else if (shape.a16_int8_h64 != nullptr && tokens <= [] {
                            static const int max_t = [] {
                                const char* v = std::getenv("QWENGINE_H64_INREG_MAX_T");
-                               return v ? std::atoi(v) : 4;
+                               return v ? std::atoi(v) : 1;
                            }();
                            return max_t;
                        }()) {

@@ -306,9 +306,11 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
             dst->bf16   = options.dense_bf16
                               ? reinterpret_cast<const __nv_bfloat16*>(d16_base + it.bf16_off)
                               : nullptr;
+            // Default to FP8 dense weights for fastest decode on sm_89+ (RTX 4090/5090);
+            // set QWENGINE_DENSE_INT8=1 for H64 INT8 A8W8 (up to 31K tok/s prefill + tighter KLD).
             static const bool dense_int8_cfg = [] {
                 const char* v = std::getenv("QWENGINE_DENSE_INT8");
-                return v == nullptr || std::atoi(v) != 0;
+                return v != nullptr && std::atoi(v) != 0;
             }();
             static const bool dense_h64_cfg = [] {
                 const char* v = std::getenv("QWENGINE_DENSE_INT8_H64");
