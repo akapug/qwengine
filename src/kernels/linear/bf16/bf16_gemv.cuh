@@ -55,8 +55,8 @@ __global__ __launch_bounds__(RowWarps* KSplit * 32) void bf16_gemv_kernel(
     RowPolicy row_policy) {
     if constexpr (FullTokens) live_tokens = Tokens;
     constexpr int kStoredPerWarp = PairRows ? RowsPerWarp / 2 : RowsPerWarp;
-    using Reduce                 = WarpKSplitReduce<KSplit, RowWarps, RowsPerWarp * Tokens>;
-    __shared__ typename Reduce::Storage reduce_storage;
+    __shared__ float ksplit_buf[KSplit > 1 ? KSplit : 1][KSplit > 1 ? RowWarps : 1]
+                               [KSplit > 1 ? RowsPerWarp : 1][KSplit > 1 ? Tokens : 1];
 
     pdl_trigger();
     const int lane      = static_cast<int>(threadIdx.x) & 31;
@@ -118,55 +118,107 @@ __global__ __launch_bounds__(RowWarps* KSplit * 32) void bf16_gemv_kernel(
         if (kk < k_end) load_weight_packs(kk, wp);
     }
 
-    // Butterfly reduction: every lane holds every total; lane t finishes token t.
+    // Direct lane-parallel reduction (bit-exact IEEE-754 order):
+    // - KSplit > 1: warp_sum4/warp_sum2 lanes write directly into ksplit_buf without broadcast
+    //   shuffles; then only k_slice == 0 lanes t < Tokens sum their own KSplit partials (no
+    //   112-load serial WarpKSplitReduce).
+    // - KSplit == 1: lane t extracts only its own token's row totals directly.
     static_assert(Tokens <= 32);
-    float totals[RowsPerWarp * Tokens];
-    if constexpr (Tokens >= 3 && Tokens <= 8) {
+    float row_totals[RowsPerWarp];
+    if constexpr (KSplit > 1) {
+        if constexpr (Tokens >= 3 && Tokens <= 8) {
 #pragma unroll
-        for (int r = 0; r < RowsPerWarp; ++r) {
-            const float s4 =
-                warp_sum4(acc[r][0], acc[r][1], acc[r][2], Tokens >= 4 ? acc[r][3] : 0.f, lane);
-            totals[0 * RowsPerWarp + r] = __shfl_sync(kFullWarpMask, s4, 0);
-            totals[1 * RowsPerWarp + r] = __shfl_sync(kFullWarpMask, s4, 8);
-            totals[2 * RowsPerWarp + r] = __shfl_sync(kFullWarpMask, s4, 16);
-            if constexpr (Tokens >= 4) {
-                totals[3 * RowsPerWarp + r] = __shfl_sync(kFullWarpMask, s4, 24);
-            }
-            if constexpr (Tokens == 5) {
-                totals[4 * RowsPerWarp + r] = warp_sum(acc[r][4]);
-            } else if constexpr (Tokens >= 6) {
-                const float s8 =
-                    warp_sum4(acc[r][4], acc[r][5], Tokens >= 7 ? acc[r][6] : 0.f,
-                              Tokens >= 8 ? acc[r][7] : 0.f, lane);
-                totals[4 * RowsPerWarp + r] = __shfl_sync(kFullWarpMask, s8, 0);
-                totals[5 * RowsPerWarp + r] = __shfl_sync(kFullWarpMask, s8, 8);
-                if constexpr (Tokens >= 7) {
-                    totals[6 * RowsPerWarp + r] = __shfl_sync(kFullWarpMask, s8, 16);
+            for (int r = 0; r < RowsPerWarp; ++r) {
+                const float s4 =
+                    warp_sum4(acc[r][0], acc[r][1], acc[r][2], Tokens >= 4 ? acc[r][3] : 0.f, lane);
+                if ((lane & 7) == 0 && (lane >> 3) < (Tokens < 4 ? Tokens : 4)) {
+                    ksplit_buf[k_slice][row_warp][r][lane >> 3] = s4;
                 }
-                if constexpr (Tokens >= 8) {
-                    totals[7 * RowsPerWarp + r] = __shfl_sync(kFullWarpMask, s8, 24);
+                if constexpr (Tokens == 5) {
+                    const float s5 = warp_sum(acc[r][4]);
+                    if (lane == 0) ksplit_buf[k_slice][row_warp][r][4] = s5;
+                } else if constexpr (Tokens >= 6) {
+                    const float s8 =
+                        warp_sum4(acc[r][4], acc[r][5], Tokens >= 7 ? acc[r][6] : 0.f,
+                                  Tokens >= 8 ? acc[r][7] : 0.f, lane);
+                    if ((lane & 7) == 0 && (4 + (lane >> 3)) < Tokens) {
+                        ksplit_buf[k_slice][row_warp][r][4 + (lane >> 3)] = s8;
+                    }
                 }
             }
+        } else if constexpr (Tokens == 2) {
+#pragma unroll
+            for (int r = 0; r < RowsPerWarp; ++r) {
+                const float s2 = warp_sum2(acc[r][0], acc[r][1], lane);
+                if ((lane & 15) == 0) ksplit_buf[k_slice][row_warp][r][lane >> 4] = s2;
+            }
+        } else {
+#pragma unroll
+            for (int t = 0; t < Tokens; ++t) {
+#pragma unroll
+                for (int r = 0; r < RowsPerWarp; ++r) {
+                    const float s = warp_sum(acc[r][t]);
+                    if (lane == 0) ksplit_buf[k_slice][row_warp][r][t] = s;
+                }
+            }
+        }
+        __syncthreads();
+        if (k_slice != 0 || row_begin >= row_limit) return;
+        if (lane < Tokens && (FullTokens || lane < live_tokens)) {
+#pragma unroll
+            for (int r = 0; r < RowsPerWarp; ++r) {
+                float sum = ksplit_buf[0][row_warp][r][lane];
+#pragma unroll
+                for (int s = 1; s < KSplit; ++s) sum += ksplit_buf[s][row_warp][r][lane];
+                row_totals[r] = sum;
+            }
+            finish_token<PairRows>(output, row_policy, Bf16UnitScale{}, row_begin, lane, row_totals,
+                                   n);
         }
     } else {
+        if (row_begin >= row_limit) return;
+        if constexpr (Tokens >= 3 && Tokens <= 8) {
 #pragma unroll
-        for (int t = 0; t < Tokens; ++t) {
+            for (int r = 0; r < RowsPerWarp; ++r) {
+                const float s4 =
+                    warp_sum4(acc[r][0], acc[r][1], acc[r][2], Tokens >= 4 ? acc[r][3] : 0.f, lane);
+                const float v03 = __shfl_sync(kFullWarpMask, s4, (lane & 3) * 8);
+                if constexpr (Tokens <= 4) {
+                    row_totals[r] = v03;
+                } else if constexpr (Tokens == 5) {
+                    const float v4 = warp_sum(acc[r][4]);
+                    row_totals[r]  = (lane < 4) ? v03 : v4;
+                } else {
+                    const float s8 =
+                        warp_sum4(acc[r][4], acc[r][5], Tokens >= 7 ? acc[r][6] : 0.f,
+                                  Tokens >= 8 ? acc[r][7] : 0.f, lane);
+                    const float v47 = __shfl_sync(kFullWarpMask, s8, (lane & 3) * 8);
+                    row_totals[r]   = (lane < 4) ? v03 : v47;
+                }
+            }
+        } else if constexpr (Tokens == 2) {
 #pragma unroll
-            for (int r = 0; r < RowsPerWarp; ++r) totals[t * RowsPerWarp + r] = warp_sum(acc[r][t]);
+            for (int r = 0; r < RowsPerWarp; ++r) {
+                const float s2 = warp_sum2(acc[r][0], acc[r][1], lane);
+                row_totals[r]  = __shfl_sync(kFullWarpMask, s2, (lane & 1) * 16);
+            }
+        } else if constexpr (Tokens == 1) {
+#pragma unroll
+            for (int r = 0; r < RowsPerWarp; ++r) row_totals[r] = warp_sum(acc[r][0]);
+        } else {
+#pragma unroll
+            for (int t = 0; t < Tokens; ++t) {
+#pragma unroll
+                for (int r = 0; r < RowsPerWarp; ++r) {
+                    const float s = warp_sum(acc[r][t]);
+                    if (lane == t) row_totals[r] = s;
+                }
+            }
         }
-    }
-    if (!Reduce::template run<true>(reduce_storage, row_warp, k_slice, lane, totals)) return;
-    if (row_begin >= row_limit) return;
-    float row_totals[RowsPerWarp];
-#pragma unroll
-    for (int t = 0; t < Tokens; ++t) {
-        if (lane == t) {
-#pragma unroll
-            for (int r = 0; r < RowsPerWarp; ++r) row_totals[r] = totals[t * RowsPerWarp + r];
+        if (lane < Tokens && (FullTokens || lane < live_tokens)) {
+            finish_token<PairRows>(output, row_policy, Bf16UnitScale{}, row_begin, lane, row_totals,
+                                   n);
         }
-    }
-    if (lane < Tokens && (FullTokens || lane < live_tokens)) {
-        finish_token<PairRows>(output, row_policy, Bf16UnitScale{}, row_begin, lane, row_totals, n);
     }
 }
 
