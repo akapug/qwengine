@@ -578,28 +578,135 @@ __global__ __launch_bounds__(kSelectThreads, 2) void indexer_select_kernel(
     const unsigned lower_lanes = (1u << lane) - 1u;
 
     // ---- Fast direct path when all scores fit in shared memory (nb <= kCandidates):
-    // store keys indexed directly by block id, radix-select in SMEM, and emit strictly ascending
-    // via warp-segment ballots (zero atomics, zero cand_id array, zero bitmap).
+    // Fuse 12-bit MSB pass (4096 bins aliased in unused cand_id[]) directly into the float4 load,
+    // then finish with at most two 10-bit passes (12 + 10 + 10 = 32 bits exact) and 16-warp
+    // parallel descending scans.
     const int vectors = (nb + 3) / 4;
     if (nb <= kCandidates) {
-        for (int vi = thread; vi < vectors; vi += kSelectThreads) {
-            const float4 v = load_vec<float4>(row + 4 * vi);
+        int* hist = sh.cand_id;
+#pragma unroll
+        for (int i = thread; i < 4096; i += kSelectThreads) hist[i] = 0;
+        __syncthreads();
+        for (int vbase = 0; vbase < vectors; vbase += kSelectThreads) {
+            const int vi   = vbase + thread;
+            const float4 v = vi < vectors ? load_vec<float4>(row + 4 * vi)
+                                          : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
             const int i0   = 4 * vi;
-            if (i0 < nb) sh.cand_key[i0] = ordered_score_bits(v.x);
-            if (i0 + 1 < nb) sh.cand_key[i0 + 1] = ordered_score_bits(v.y);
-            if (i0 + 2 < nb) sh.cand_key[i0 + 2] = ordered_score_bits(v.z);
-            if (i0 + 3 < nb) sh.cand_key[i0 + 3] = ordered_score_bits(v.w);
+            const std::uint32_t ks[4] = {
+                i0 < nb ? ordered_score_bits(v.x) : 0u,
+                i0 + 1 < nb ? ordered_score_bits(v.y) : 0u,
+                i0 + 2 < nb ? ordered_score_bits(v.z) : 0u,
+                i0 + 3 < nb ? ordered_score_bits(v.w) : 0u,
+            };
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const bool ok = (i0 + e) < nb;
+                if (ok) sh.cand_key[i0 + e] = ks[e];
+                const unsigned active = __ballot_sync(kFullWarpMask, ok);
+                if (ok) {
+                    const int bin        = static_cast<int>(ks[e] >> 20);
+                    const unsigned peers = __match_any_sync(active, bin);
+                    if ((__ffs(peers) - 1) == lane) atomicAdd(&hist[bin], __popc(peers));
+                }
+            }
         }
         __syncthreads();
-        const RadixResult r = radix_select(
-            qsa::kTopBlocks,
-            [&](auto&& fn) {
-                for (int base = 0; base < nb; base += kSelectThreads) {
-                    const int i = base + thread;
-                    fn(i < nb ? sh.cand_key[i] : 0u, i < nb);
+
+        // 16-warp descending prefix scan over 4096 bins (8 bins/thread).
+        RadixResult r{0u, 0u, qsa::kTopBlocks, 0};
+        {
+            int h[8];
+            int local = 0;
+#pragma unroll
+            for (int b = 0; b < 8; ++b) {
+                const int bin = 4095 - (thread * 8 + b);
+                h[b]          = hist[bin];
+                local += h[b];
+            }
+            int inclusive = local;
+#pragma unroll
+            for (int offset = 1; offset < 32; offset <<= 1) {
+                const int prev = __shfl_up_sync(kFullWarpMask, inclusive, offset);
+                if (lane >= offset) inclusive += prev;
+            }
+            if (lane == 31) sh.warp_count[warp] = inclusive;
+            __syncthreads();
+            int greater = inclusive - local;
+#pragma unroll
+            for (int w = 0; w < kSelectWarps; ++w) {
+                if (w < warp) greater += sh.warp_count[w];
+            }
+#pragma unroll
+            for (int b = 0; b < 8; ++b) {
+                if (greater < r.want && greater + h[b] >= r.want) {
+                    sh.digit[0] = 4095 - (thread * 8 + b);
+                    sh.digit[1] = greater;
+                    sh.digit[2] = h[b];
                 }
-            },
-            sh);
+                greater += h[b];
+            }
+            // Clear lower 1024 bins for the upcoming 10-bit pass(es).
+            hist[thread]                  = 0;
+            hist[thread + kSelectThreads] = 0;
+            __syncthreads();
+            r.want -= sh.digit[1];
+            r.bucket = sh.digit[2];
+            r.prefix = static_cast<std::uint32_t>(sh.digit[0]) << 20;
+            r.mask   = 0xfff00000u;
+        }
+
+        // At most two 10-bit refinement passes (shift = 10, then shift = 0 if exact 22-bit tie).
+        if (r.bucket != r.want) {
+            for (int shift = 10; shift >= 0; shift -= 10) {
+                for (int base = 0; base < nb; base += kSelectThreads) {
+                    const int i           = base + thread;
+                    const std::uint32_t k = i < nb ? sh.cand_key[i] : 0u;
+                    const bool match      = i < nb && (k & r.mask) == r.prefix;
+                    const unsigned active = __ballot_sync(kFullWarpMask, match);
+                    if (match) {
+                        const int bin        = static_cast<int>((k >> shift) & 1023u);
+                        const unsigned peers = __match_any_sync(active, bin);
+                        if ((__ffs(peers) - 1) == lane) atomicAdd(&hist[bin], __popc(peers));
+                    }
+                }
+                __syncthreads();
+                const int b0 = 1023 - (thread * 2);
+                const int b1 = b0 - 1;
+                const int h0 = hist[b0];
+                const int h1 = hist[b1];
+                const int local = h0 + h1;
+                int inclusive   = local;
+#pragma unroll
+                for (int offset = 1; offset < 32; offset <<= 1) {
+                    const int prev = __shfl_up_sync(kFullWarpMask, inclusive, offset);
+                    if (lane >= offset) inclusive += prev;
+                }
+                if (lane == 31) sh.warp_count[warp] = inclusive;
+                __syncthreads();
+                int greater = inclusive - local;
+#pragma unroll
+                for (int w = 0; w < kSelectWarps; ++w) {
+                    if (w < warp) greater += sh.warp_count[w];
+                }
+                if (greater < r.want && greater + h0 >= r.want) {
+                    sh.digit[0] = b0;
+                    sh.digit[1] = greater;
+                    sh.digit[2] = h0;
+                } else if (greater + h0 < r.want && greater + local >= r.want) {
+                    sh.digit[0] = b1;
+                    sh.digit[1] = greater + h0;
+                    sh.digit[2] = h1;
+                }
+                hist[b0] = 0;
+                hist[b1] = 0;
+                __syncthreads();
+                r.want -= sh.digit[1];
+                r.bucket = sh.digit[2];
+                r.prefix |= static_cast<std::uint32_t>(sh.digit[0]) << shift;
+                r.mask |= 1023u << shift;
+                if (r.bucket == r.want) break;
+            }
+        }
         const int segment = (((nb + kSelectWarps - 1) / kSelectWarps) + 31) & ~31;
         const int begin   = warp * segment;
         const int end     = min(nb, begin + segment);
@@ -911,8 +1018,14 @@ void indexer_score_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* block_k
     auto* scores          = static_cast<float*>(workspace);
     const int ld          = score_ld(max_blocks);
     const int total_tiles = (max_blocks + kScoreTileBlocks - 1) / kScoreTileBlocks;
-    for (int begin = 0; begin < tokens; begin += kQueryChunk) {
-        const int chunk = std::min(kQueryChunk, tokens - begin);
+    int query_chunk       = kQueryChunk;
+    if (need_scores && ld > 0) {
+        const std::size_t row_bytes = static_cast<std::size_t>(ld) * sizeof(float);
+        const int fit               = static_cast<int>(std::min<std::size_t>(workspace_bytes / row_bytes, 1024));
+        if (fit >= kQueryChunk) query_chunk = (fit / kScoreTokensLarge) * kScoreTokensLarge;
+    }
+    for (int begin = 0; begin < tokens; begin += query_chunk) {
+        const int chunk = std::min(query_chunk, tokens - begin);
         if (need_scores) {
             const auto* q_ptr = static_cast<const __nv_bfloat16*>(
                 q_idx + static_cast<std::int64_t>(begin) * qsa::kIdxHeads * qsa::kIdxDim);
