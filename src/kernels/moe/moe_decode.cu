@@ -98,29 +98,6 @@ __device__ __forceinline__ ChunkNvfp4 load_chunk(const std::uint8_t* codes,
     return ch;
 }
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
-// NVFP4 -> BF16x2 decode without per-element global factor (hoisted to epilogue):
-// E2M1 (3 sig bits) x E4M3 (4 sig bits) = 7 sig bits, which is 100% exact in BF16 (8 sig bits).
-__device__ __forceinline__ void decode_nvfp4(const ChunkNvfp4& ch, std::uint32_t (&o)[16]) {
-    const std::uint32_t s2 = f16x2_from_e4m3x2(ch.s);
-    const float2 sf = __half22float2(*reinterpret_cast<const __half2*>(&s2));
-    const __nv_bfloat162 slo = __float2bfloat162_rn(sf.x);
-    const __nv_bfloat162 shi = __float2bfloat162_rn(sf.y);
-    const std::uint32_t words[4] = {ch.q.x, ch.q.y, ch.q.z, ch.q.w};
-#pragma unroll
-    for (int w = 0; w < 4; ++w) {
-        std::uint32_t h[4];
-        bf16x2_from_e2m1x4(words[w], h);
-        const __nv_bfloat162 sc = w < 2 ? slo : shi;
-#pragma unroll
-        for (int b = 0; b < 4; ++b) {
-            const __nv_bfloat162 cs = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&h[b]), sc);
-            o[4 * w + b] = *reinterpret_cast<const std::uint32_t*>(&cs);
-        }
-    }
-}
-#endif
-
 __device__ __forceinline__ void mma_bf16(float (&d)[4], std::uint32_t a0, std::uint32_t a1,
                                          std::uint32_t a2, std::uint32_t a3, std::uint32_t b0,
                                          std::uint32_t b1) {
@@ -162,12 +139,36 @@ __device__ __forceinline__ void load_x(Frag& f, const __nv_bfloat16* xrow, int c
 
 __device__ __forceinline__ void mma_frag(const Frag& f, float (&d)[4]) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
-    std::uint32_t a[16], b[16];
-    decode_nvfp4(f.r0, a);
-    decode_nvfp4(f.r1, b);
+    // Stream one 32-bit code word (8 weights = 2 MMAs) at a time to cut live decoded BF16x2
+    // registers from 32 to 8 (raising moe_up occupancy 6 -> 8 CTAs/SM with identical MMA order).
+    const std::uint32_t s0_raw = f16x2_from_e4m3x2(f.r0.s);
+    const float2 s0f = __half22float2(*reinterpret_cast<const __half2*>(&s0_raw));
+    const __nv_bfloat162 s0_lo = __float2bfloat162_rn(s0f.x);
+    const __nv_bfloat162 s0_hi = __float2bfloat162_rn(s0f.y);
+
+    const std::uint32_t s1_raw = f16x2_from_e4m3x2(f.r1.s);
+    const float2 s1f = __half22float2(*reinterpret_cast<const __half2*>(&s1_raw));
+    const __nv_bfloat162 s1_lo = __float2bfloat162_rn(s1f.x);
+    const __nv_bfloat162 s1_hi = __float2bfloat162_rn(s1f.y);
+
+    const std::uint32_t w0[4] = {f.r0.q.x, f.r0.q.y, f.r0.q.z, f.r0.q.w};
+    const std::uint32_t w1[4] = {f.r1.q.x, f.r1.q.y, f.r1.q.z, f.r1.q.w};
 #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        mma_bf16(d, a[2 * i], b[2 * i], a[2 * i + 1], b[2 * i + 1], f.x[2 * i], f.x[2 * i + 1]);
+    for (int w = 0; w < 4; ++w) {
+        std::uint32_t a[4], b[4];
+        bf16x2_from_e2m1x4(w0[w], a);
+        bf16x2_from_e2m1x4(w1[w], b);
+        const __nv_bfloat162 sc0 = w < 2 ? s0_lo : s0_hi;
+        const __nv_bfloat162 sc1 = w < 2 ? s1_lo : s1_hi;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const __nv_bfloat162 ca = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&a[k]), sc0);
+            const __nv_bfloat162 cb = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&b[k]), sc1);
+            a[k] = *reinterpret_cast<const std::uint32_t*>(&ca);
+            b[k] = *reinterpret_cast<const std::uint32_t*>(&cb);
+        }
+        mma_bf16(d, a[0], b[0], a[1], b[1], f.x[4 * w + 0], f.x[4 * w + 1]);
+        mma_bf16(d, a[2], b[2], a[3], b[3], f.x[4 * w + 2], f.x[4 * w + 3]);
     }
 #else
     // Stream one 32-bit code word (8 weights = 2 MMAs) at a time on Ampere/Ada to avoid keeping
@@ -302,7 +303,7 @@ __global__ __launch_bounds__(32) void moe_route_decode_kernel(const float* __res
 
 // --------------------------------------------------------------------------------------- moe_up
 
-__global__ void __launch_bounds__(UP_WARPS * 32, UP_WARPS == 4 ? 6 : (UP_WARPS == 8 ? 4 : 2))
+__global__ void __launch_bounds__(UP_WARPS * 32, UP_WARPS == 4 ? 8 : (UP_WARPS == 8 ? 4 : 2))
 moe_up_decode_kernel(const __nv_bfloat16* __restrict__ x, const int* __restrict__ idx,
                      const std::uint8_t* __restrict__ w, const std::uint8_t* __restrict__ ws,
                      const float* __restrict__ gate_factor, const float* __restrict__ up_factor,
@@ -310,6 +311,8 @@ moe_up_decode_kernel(const __nv_bfloat16* __restrict__ x, const int* __restrict_
     constexpr int K = H, R = 2 * I;
     constexpr int CB = K / 2, SB = K / 16;
     __shared__ float red[UP_WARPS][32][4];
+    __shared__ std::uint64_t s_mask;
+    __shared__ int s_expert;
 
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     const int g = lane >> 2, t = lane & 3;
@@ -322,11 +325,14 @@ moe_up_decode_kernel(const __nv_bfloat16* __restrict__ x, const int* __restrict_
     const int e = ld_dep(idx + slot);
     const std::uint64_t mask = slot_mask(e, lo, hi);
     if (__ffsll(static_cast<long long>(mask)) - 1 != slot) return;
+    if (threadIdx.x == 0) {
+        s_mask = mask;
+        s_expert = e;
+    }
 
     const std::size_t row = static_cast<std::size_t>(e) * R + tile * TILE + g;
     const bool on = g < M && ((mask >> (8 * g)) & 0xffu);
     const __nv_bfloat16* xrow = on ? x + static_cast<std::size_t>(g) * K : nullptr;
-    const float factor = (g & 1) ? up_factor[e] : gate_factor[e];
     const std::uint64_t wpol = l2::policy<WEIGHT_L2>();
     const std::uint8_t* wrow = w + row * CB;
     const std::uint8_t* wsrow = ws + row * SB;
@@ -350,6 +356,9 @@ moe_up_decode_kernel(const __nv_bfloat16* __restrict__ x, const int* __restrict_
     for (int v = 0; v < 4; ++v) red[warp][lane][v] = d[v];
     __syncthreads();
     if (warp == 0) {
+        const int exp_id = s_expert;
+        const std::uint64_t smask = s_mask;
+        const float factor = (g & 1) ? up_factor[exp_id] : gate_factor[exp_id];
         float s[4] = {0.f, 0.f, 0.f, 0.f};
 #pragma unroll
         for (int ww = 0; ww < UP_WARPS; ++ww)
@@ -366,7 +375,7 @@ moe_up_decode_kernel(const __nv_bfloat16* __restrict__ x, const int* __restrict_
             const int p1 = p0 + 4;
             const int n0 = 2 * t;
             const int n1 = 2 * t + 1;
-            std::uint32_t km0 = n0 < M ? std::uint32_t(mask >> (8 * n0)) & 0xffu : 0u;
+            std::uint32_t km0 = n0 < M ? std::uint32_t(smask >> (8 * n0)) & 0xffu : 0u;
             if (km0) {
                 const __nv_bfloat16 a0 = __float2bfloat16_rn((s[0] / (1.f + expf(-s[0]))) * u0);
                 const __nv_bfloat16 a2 = __float2bfloat16_rn((s[2] / (1.f + expf(-s[2]))) * u2);
@@ -378,7 +387,7 @@ moe_up_decode_kernel(const __nv_bfloat16* __restrict__ x, const int* __restrict_
                     out[base + p1] = a2;
                 }
             }
-            std::uint32_t km1 = n1 < M ? std::uint32_t(mask >> (8 * n1)) & 0xffu : 0u;
+            std::uint32_t km1 = n1 < M ? std::uint32_t(smask >> (8 * n1)) & 0xffu : 0u;
             if (km1) {
                 const __nv_bfloat16 a1 = __float2bfloat16_rn((s[1] / (1.f + expf(-s[1]))) * u1);
                 const __nv_bfloat16 a3 = __float2bfloat16_rn((s[3] / (1.f + expf(-s[3]))) * u3);
