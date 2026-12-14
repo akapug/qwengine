@@ -5,15 +5,22 @@
 // The ordering key is exact for finite logits (including numeric-zero ties); candidate storage is
 // bounded by the semantic top-20 cap and all global staging is supplied by the caller.
 
+#include "kernels/common/memory.cuh"
 #include "kernels/common/score_id_order.cuh"
 #include "kernels/head/head.h"
 #include "kernels/head/sampling_workspace.h"
 
+#include <algorithm>
 #include <climits>
 #include <cstdint>
 #include <math_constants.h>
 
 namespace qwengine::kernels {
+
+inline std::int32_t sampler_num_tiles(std::int32_t token_domain, std::int32_t /*cols*/) {
+    const std::int32_t partial_blocks = sampler_partial_blocks(token_domain);
+    return partial_blocks < 64 ? partial_blocks : 64;
+}
 
 // Fast exact descending 32-lane bitonic warp sort and top-20 merge (zero CUB overhead).
 __device__ __forceinline__ unsigned long long sampling_warp_sort32_desc(unsigned long long v,
@@ -32,12 +39,31 @@ __device__ __forceinline__ unsigned long long sampling_warp_sort32_desc(unsigned
     return v;
 }
 
+// Inserts one candidate key into sorted descending `top20` (lanes 0..19) using 4 instructions
+// (ballot + popc + shfl_up + select) instead of a 15-shuffle 32-lane bitonic sort.
+__device__ __forceinline__ unsigned long long
+sampling_warp_insert1_top20(unsigned long long top20, unsigned long long k_new, int lane) {
+    const unsigned gt_mask           = __ballot_sync(0xffffffffu, lane < 20 && top20 > k_new);
+    const int pos                    = __popc(gt_mask);
+    const unsigned long long shifted = __shfl_up_sync(0xffffffffu, top20, 1);
+    return (lane < pos) ? top20 : ((lane == pos) ? k_new : shifted);
+}
+
 __device__ __forceinline__ unsigned long long
 sampling_warp_merge_top20_from32(unsigned long long top20, unsigned long long in_key, int cap,
                                  int lane) {
     const unsigned long long thresh = __shfl_sync(0xffffffffu, top20, cap - 1);
-    const unsigned int mask         = __ballot_sync(0xffffffffu, in_key > thresh);
+    unsigned int mask               = __ballot_sync(0xffffffffu, in_key > thresh);
     if (mask == 0u) return top20;
+    if (__popc(mask) <= 4) {
+        while (mask != 0u) {
+            const int src                  = __ffs(mask) - 1;
+            mask                          &= mask - 1u;
+            const unsigned long long k_new = __shfl_sync(0xffffffffu, in_key, src);
+            top20                          = sampling_warp_insert1_top20(top20, k_new, lane);
+        }
+        return top20;
+    }
     if (mask & 0x00000FFFu) {
         const unsigned long long s =
             __shfl_sync(0xffffffffu, in_key, (lane >= 20) ? (lane - 20) : 0);
@@ -58,13 +84,208 @@ sampling_warp_merge_top20_from32(unsigned long long top20, unsigned long long in
 
 __device__ __forceinline__ unsigned long long sampling_warp_merge_top20(unsigned long long top20,
                                                                         unsigned long long cand20,
-                                                                        int lane) {
+                                                                        int cap, int lane) {
+    const unsigned long long thresh = __shfl_sync(0xffffffffu, top20, cap - 1);
+    const unsigned int mask         = __ballot_sync(0xffffffffu, lane < cap && cand20 > thresh);
+    if (mask == 0u) return top20;
+    const int cnt = __popc(mask);
+    if (cnt <= 4) {
+        for (int i = 0; i < cnt; ++i) {
+            const unsigned long long k_new = __shfl_sync(0xffffffffu, cand20, i);
+            top20                          = sampling_warp_insert1_top20(top20, k_new, lane);
+        }
+        return top20;
+    }
     const unsigned long long lo12 =
         __shfl_sync(0xffffffffu, cand20, (lane >= 20) ? (lane - 20) : 0);
     top20 = sampling_warp_sort32_desc((lane < 20) ? top20 : lo12, lane);
-    const unsigned long long hi8 =
-        __shfl_sync(0xffffffffu, cand20, (lane >= 20 && lane < 28) ? (lane - 8) : 0);
-    top20 = sampling_warp_sort32_desc((lane < 20) ? top20 : ((lane < 28) ? hi8 : 0ull), lane);
+    if (mask & 0x000FF000u) {
+        const unsigned long long thresh2 = __shfl_sync(0xffffffffu, top20, cap - 1);
+        const unsigned long long c12     = __shfl_sync(0xffffffffu, cand20, 12);
+        if (c12 > thresh2) {
+            const unsigned long long hi8 =
+                __shfl_sync(0xffffffffu, cand20, (lane >= 20 && lane < 28) ? (lane - 8) : 0);
+            top20 =
+                sampling_warp_sort32_desc((lane < 20) ? top20 : ((lane < 28) ? hi8 : 0ull), lane);
+        }
+    }
+    return top20;
+}
+
+template <int NumWarps>
+__device__ __forceinline__ unsigned long long sampling_block_merge_top20(
+    unsigned long long top20, int cap, int warp, int lane,
+    unsigned long long (&smem)[NumWarps][kSamplerCandidateCap]) {
+    static_assert((NumWarps & (NumWarps - 1)) == 0);
+    if (lane < kSamplerCandidateCap) smem[warp][lane] = top20;
+    __syncthreads();
+#pragma unroll
+    for (int stride = NumWarps >> 1; stride > 0; stride >>= 1) {
+        if (warp < stride) {
+            const unsigned long long cand =
+                (lane < kSamplerCandidateCap) ? smem[warp + stride][lane] : 0ull;
+            top20 = sampling_warp_merge_top20(top20, cand, cap, lane);
+            if (stride > 1 && lane < kSamplerCandidateCap) smem[warp][lane] = top20;
+        }
+        if (stride > 1) __syncthreads();
+    }
+    return top20;
+}
+
+// Register-buffered exact threshold-bounded top-`cap` tile extractor (256 threads, <= 4096 elems).
+// Loads <= 16 floats/thread via 4x coalesced float4 into registers, computes an exact lower bound
+// `thresh_f = min_w (3rd largest thread-max in warp w)` (>= 24 >= cap elements guaranteed >= thresh_f),
+// collects the ~30-40 passing keys into shared memory, and reduces them in warp 0 (skipping 8-warp
+// block merge). Falls back to exact coalesced scan if > 256 elements tie at/above `thresh_f`.
+template <typename AdjustFn>
+__device__ __forceinline__ bool sampling_tile_top20_fast(
+    const float* __restrict__ row, int t_begin, int t_end, int cap, int tid, int warp, int lane,
+    bool penalties, AdjustFn&& adjust, unsigned long long& out_warp0_top20) {
+    constexpr int kFastCandCap = 256;
+    if (((reinterpret_cast<std::uintptr_t>(row) & 15u) != 0u) || ((t_begin & 3) != 0) ||
+        (t_end - t_begin > 4096)) {
+        return false;
+    }
+
+    __shared__ float s_w3[kSamplerBlock / 32];
+    __shared__ int s_cnt;
+    __shared__ unsigned long long s_cand[kFastCandCap];
+
+    float reg[16];
+    float my_max     = -CUDART_INF_F;
+    const auto* row4 = reinterpret_cast<const float4*>(row);
+#pragma unroll
+    for (int it = 0; it < 4; ++it) {
+        const int v0 = t_begin + (it * kSamplerBlock + tid) * 4;
+        if (v0 + 4 <= t_end) {
+            const float4 f = load_vec<float4>(row4 + (v0 >> 2));
+            float x0 = f.x, x1 = f.y, x2 = f.z, x3 = f.w;
+            if (penalties) {
+                x0 = adjust(x0, v0);
+                x1 = adjust(x1, v0 + 1);
+                x2 = adjust(x2, v0 + 2);
+                x3 = adjust(x3, v0 + 3);
+            }
+            reg[it * 4 + 0] = x0;
+            reg[it * 4 + 1] = x1;
+            reg[it * 4 + 2] = x2;
+            reg[it * 4 + 3] = x3;
+            my_max          = fmaxf(my_max, fmaxf(fmaxf(x0, x1), fmaxf(x2, x3)));
+        } else {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int v = v0 + j;
+                if (v < t_end) {
+                    const float x   = penalties ? adjust(row[v], v) : row[v];
+                    reg[it * 4 + j] = x;
+                    my_max          = fmaxf(my_max, x);
+                } else {
+                    reg[it * 4 + j] = -CUDART_INF_F;
+                }
+            }
+        }
+    }
+
+    auto warp_argmax_lane = [&](float val) -> int {
+        float bv = val;
+        int bi   = lane;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, bv, off);
+            const int oi   = __shfl_xor_sync(0xffffffffu, bi, off);
+            if (ov > bv || (ov == bv && oi < bi)) {
+                bv = ov;
+                bi = oi;
+            }
+        }
+        return bi;
+    };
+    float m      = my_max;
+    const int w0 = warp_argmax_lane(m);
+    if (lane == w0) m = -CUDART_INF_F;
+    const int w1 = warp_argmax_lane(m);
+    if (lane == w1) m = -CUDART_INF_F;
+    float m3 = m;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        m3 = fmaxf(m3, __shfl_xor_sync(0xffffffffu, m3, off));
+    }
+    if (lane == 0) s_w3[warp] = m3;
+    if (tid == 0) s_cnt = 0;
+    __syncthreads();
+
+    float thresh_f = s_w3[0];
+#pragma unroll
+    for (int w = 1; w < kSamplerBlock / 32; ++w) thresh_f = fminf(thresh_f, s_w3[w]);
+
+    if (my_max >= thresh_f) {
+#pragma unroll
+        for (int it = 0; it < 4; ++it) {
+            const int v0 = t_begin + (it * kSamplerBlock + tid) * 4;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int v = v0 + j;
+                if (v < t_end && reg[it * 4 + j] >= thresh_f) {
+                    const int slot = atomicAdd(&s_cnt, 1);
+                    if (slot < kFastCandCap) {
+                        s_cand[slot] = score_id_order_key(reg[it * 4 + j], v);
+                    }
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    const int cnt = s_cnt;
+    if (cnt > kFastCandCap) return false;
+
+    if (warp == 0) {
+        unsigned long long top20 = 0ull;
+        for (int base = 0; base < cnt; base += 32) {
+            const int idx                = base + lane;
+            const unsigned long long key = (idx < cnt) ? s_cand[idx] : 0ull;
+            top20                        = sampling_warp_merge_top20_from32(top20, key, cap, lane);
+        }
+        out_warp0_top20 = top20;
+    }
+    return true;
+}
+
+// Coalesced tile scanner fallback (used for > 4096-element tiles or > 256 equal-logit ties).
+template <int BlockThreads, typename AdjustFn>
+__device__ __forceinline__ unsigned long long sampling_scan_tile_top20(
+    const float* __restrict__ row, int t_begin, int t_end, int cap, int warp, int lane,
+    bool allow_prefilter, AdjustFn&& adjust) {
+    unsigned long long top20 = 0ull;
+    if (allow_prefilter) {
+        float thresh_f = -CUDART_INF_F;
+        for (int chunk = t_begin + warp * 32; chunk < t_end; chunk += BlockThreads) {
+            const int v   = chunk + lane;
+            const bool in = v < t_end;
+            const float x = in ? row[v] : -CUDART_INF_F;
+            if (__any_sync(0xffffffffu, in && x >= thresh_f)) {
+                unsigned long long key = 0ull;
+                if (in && x >= thresh_f) {
+                    const float adj = adjust(x, v);
+                    if (adj >= thresh_f) key = score_id_order_key(adj, v);
+                }
+                top20 = sampling_warp_merge_top20_from32(top20, key, cap, lane);
+                const unsigned long long tu = __shfl_sync(0xffffffffu, top20, cap - 1);
+                thresh_f = (tu == 0ull) ? -CUDART_INF_F : score_from_order_key(tu);
+            }
+        }
+        return top20;
+    }
+
+    for (int chunk = t_begin + warp * 32; chunk < t_end; chunk += BlockThreads) {
+        const int v            = chunk + lane;
+        unsigned long long key = 0ull;
+        if (v < t_end) {
+            const float raw = row[v];
+            key             = score_id_order_key(adjust(raw, v), v);
+        }
+        top20 = sampling_warp_merge_top20_from32(top20, key, cap, lane);
+    }
     return top20;
 }
 

@@ -300,14 +300,12 @@ void StepRunner::enqueue_step(int32_t T, cudaStream_t s, bool draft) {
                                       st.gdn_control(), config_dev_, draft && mtp_, s);
             transition_done = draft && mtp_;
         } else {
-            CUDA_CHECK(cudaMemcpyAsync(&out_dev_->length, &in_dev_->length, sizeof(int32_t),
-                                       cudaMemcpyDeviceToDevice, s));
             k::speculative_accept(out_dev_->target, ws.logits, in_dev_->drafts, &in_dev_->k, T - 1,
                                   dims::kVocab, config_dev_, &out_dev_->length, &out_dev_->anchor,
                                   out_dev_->licensed, &out_dev_->licensed_count,
                                   &out_dev_->accepted, ws.accept_ws, ws.accept_ws_bytes, s,
-                                  dists_->next, &in_dev_->draft_kind);
-            step_set_gdn_commit(out_dev_, st.gdn_control(), s);
+                                  dists_->next, &in_dev_->draft_kind, &in_dev_->length,
+                                  &st.gdn_control()->commit);
         }
         // Defer GDN state folding into the next step's gdn_conv/gdn_recurrent kernels in-register
         // (using double-buffered 8-column record banks, zero extra HBM pass). Join df_bg first

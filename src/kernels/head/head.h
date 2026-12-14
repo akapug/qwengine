@@ -173,7 +173,9 @@ void speculative_accept(const std::int32_t* target_tokens, const float* logits,
                         std::int32_t* licensed_tokens, std::int32_t* licensed_count,
                         std::int32_t* accepted, void* workspace, std::size_t workspace_bytes,
                         cudaStream_t stream, const DraftDistribution* draft_dist = nullptr,
-                        const std::int32_t* draft_kind = nullptr);
+                        const std::int32_t* draft_kind = nullptr,
+                        const std::int32_t* in_length = nullptr,
+                        std::int32_t* commit_out = nullptr);
 
 /**
  * MTP round transition after acceptance (k = verify width - 1, A = clamp(*accepted, 0, k)):

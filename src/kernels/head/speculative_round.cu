@@ -6,6 +6,7 @@
 
 #include "core/device.h"
 #include "core/model_dims.h"
+#include "kernels/common/pdl.cuh"
 #include "kernels/head/head.h"
 #include "kernels/head/sampling_device.cuh"
 
@@ -33,9 +34,10 @@ __global__ void speculative_prepare_verify_inputs_kernel(const std::int32_t* anc
 __device__ __forceinline__ void
 speculative_store_accept_result(const std::int32_t* drafts, std::int32_t k,
                                 std::int32_t accepted_count, std::int32_t terminal_token,
-                                std::int32_t* length, std::int32_t* anchor,
-                                std::int32_t* licensed_tokens, std::int32_t* licensed_count,
-                                std::int32_t* accepted, const SamplingConfig& config) {
+                                const std::int32_t* in_length, std::int32_t* length,
+                                std::int32_t* anchor, std::int32_t* licensed_tokens,
+                                std::int32_t* licensed_count, std::int32_t* accepted,
+                                std::int32_t* commit_out, const SamplingConfig& config) {
     for (int i = 0; i <= k; ++i) { licensed_tokens[i] = 0; }
     for (int i = 0; i < accepted_count; ++i) { licensed_tokens[i] = drafts[i]; }
     licensed_tokens[accepted_count] = terminal_token;
@@ -44,14 +46,15 @@ speculative_store_accept_result(const std::int32_t* drafts, std::int32_t k,
     *licensed_count    = produced;
     *accepted          = accepted_count;
     *anchor            = terminal_token;
-    *length += produced;
+    *length            = (in_length != nullptr ? *in_length : *length) + produced;
+    if (commit_out != nullptr) { *commit_out = produced; }
     if (config.token_counts != nullptr) {
         for (int i = 0; i < produced; ++i) { atomicAdd(&config.token_counts[licensed_tokens[i]], 1); }
     }
 }
 
-// Per (tile, column): threshold-filtered exact warp-bitonic top-`cap` (cap <= 20) over
-// penalty-adjusted column logits. Uses <= 64 tiles per column (~8x fewer blocks & zero CUB sort).
+// Per (tile, column): float4 threshold-filtered exact warp-bitonic top-`cap` (cap <= 20) over
+// penalty-adjusted column logits. Uses <= 1 wave across columns & PDL overlap with lm_head.
 __launch_bounds__(kSamplerBlock) __global__ void speculative_sampling_partial_topk_kernel(
     const float* logits, const std::int32_t* drafts, const std::int32_t* current_extent,
     const SamplingConfig* config, std::int32_t token_domain, std::int32_t physical_rows,
@@ -75,66 +78,60 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_sampling_partial_to
     const int lane          = static_cast<int>(threadIdx.x) & 31;
     const int cap           = (greedy && !relaxed) ? 1 : sampling_candidate_cap(cfg, token_domain);
     const std::int64_t base = static_cast<std::int64_t>(col) * physical_rows;
-    const int tile_len      = (token_domain + num_tiles - 1) / num_tiles;
+    const int tile_len      = ((token_domain + num_tiles - 1) / num_tiles + 3) & ~3;
     const int t_begin       = tile * tile_len;
     const int t_end         = min(token_domain, t_begin + tile_len);
+
+    pdl_wait();
+    const float* row = pdl_coherent(logits) + base;
 
     if (greedy && !relaxed) {
         __shared__ unsigned long long greedy_warp_keys[kSamplerBlock / 32];
         unsigned long long best = 0ull;
         for (int v = t_begin + static_cast<int>(threadIdx.x); v < t_end; v += kSamplerBlock) {
-            const float raw      = logits[base + v];
+            const float raw      = row[v];
             const float adjusted = sampling_adjusted_logit(raw, v, cfg, drafts, col);
             const unsigned long long key = sampling_sort_key(adjusted, v);
             if (key > best) best = key;
         }
         best = sampling_block_max_key(best, greedy_warp_keys);
+        pdl_trigger();
         if (threadIdx.x == 0) {
             workspace.partial_keys[sampling_partial_offset(workspace, col, tile, 0)] = best;
         }
         return;
     }
 
-    unsigned long long top20 = 0ull;
-    for (int chunk = t_begin + warp * 32; chunk < t_end; chunk += kSamplerBlock) {
-        const int v = chunk + lane;
-        unsigned long long key = 0ull;
-        if (v < t_end) {
-            const float raw = logits[base + v];
-            const float adjusted =
-                penalties ? sampling_adjusted_logit(raw, v, cfg, drafts, col) : raw;
-            key = sampling_sort_key(adjusted, v);
-        }
-        top20 = sampling_warp_merge_top20_from32(top20, key, cap, lane);
+    auto adjust_fn = [&](float raw, int v) -> float {
+        return penalties ? sampling_adjusted_logit(raw, v, cfg, drafts, col) : raw;
+    };
+    unsigned long long merged = 0ull;
+    if (!sampling_tile_top20_fast(row, t_begin, t_end, cap, static_cast<int>(threadIdx.x), warp,
+                                  lane, penalties, adjust_fn, merged)) {
+        const bool allow_prefilter =
+            !penalties || (cfg.presence_penalty >= 0.0f && cfg.frequency_penalty >= 0.0f);
+        const unsigned long long top20 = sampling_scan_tile_top20<kSamplerBlock>(
+            row, t_begin, t_end, cap, warp, lane, allow_prefilter, adjust_fn);
+        __shared__ unsigned long long smem[kSamplerBlock / 32][kSamplerCandidateCap];
+        merged = sampling_block_merge_top20<kSamplerBlock / 32>(top20, cap, warp, lane, smem);
     }
-
-    __shared__ unsigned long long smem[kSamplerBlock / 32][kSamplerCandidateCap];
-    if (lane < kSamplerCandidateCap) smem[warp][lane] = top20;
-    __syncthreads();
-
-    if (warp == 0) {
-        unsigned long long merged = (lane < kSamplerCandidateCap) ? smem[0][lane] : 0ull;
-#pragma unroll
-        for (int w = 1; w < kSamplerBlock / 32; ++w) {
-            const unsigned long long cand = (lane < kSamplerCandidateCap) ? smem[w][lane] : 0ull;
-            merged                        = sampling_warp_merge_top20(merged, cand, lane);
-        }
-        if (lane < cap) {
-            workspace.partial_keys[sampling_partial_offset(workspace, col, tile, lane)] = merged;
-        }
+    pdl_trigger();
+    if (warp == 0 && lane < cap) {
+        workspace.partial_keys[sampling_partial_offset(workspace, col, tile, lane)] = merged;
     }
 }
 
-// One CTA per column merges all `num_tiles` (<= 64) tile top-20 lists via warp bitonic sort,
+// One CTA per column merges all `num_tiles` tile top-20 lists via warp bitonic sort,
 // normalizes the truncated target distribution, and the last column to finish runs sequential
 // accept/commit.
 __launch_bounds__(kSamplerGroupBlock) __global__ void speculative_sampling_group_finalize_kernel(
     const std::int32_t* target_tokens, const std::int32_t* drafts,
-    const std::int32_t* current_extent, std::int32_t* length, std::int32_t* anchor,
-    std::int32_t* licensed_tokens, std::int32_t* licensed_count, std::int32_t* accepted,
-    const SamplingConfig* config, std::int32_t token_domain, std::int32_t k,
-    std::int32_t num_tiles, SamplingWorkspace workspace,
-    const DraftDistribution* draft_dist, const std::int32_t* draft_kind) {
+    const std::int32_t* current_extent, const std::int32_t* in_length, std::int32_t* length,
+    std::int32_t* anchor, std::int32_t* licensed_tokens, std::int32_t* licensed_count,
+    std::int32_t* accepted, std::int32_t* commit_out, const SamplingConfig* config,
+    std::int32_t token_domain, std::int32_t k, std::int32_t num_tiles,
+    SamplingWorkspace workspace, const DraftDistribution* draft_dist,
+    const std::int32_t* draft_kind) {
     const int col = static_cast<int>(blockIdx.y);
     const int tid = static_cast<int>(threadIdx.x);
     int extent    = *current_extent;
@@ -145,12 +142,18 @@ __launch_bounds__(kSamplerGroupBlock) __global__ void speculative_sampling_group
     const bool penalties     = cfg.presence_penalty != 0.0f || cfg.frequency_penalty != 0.0f;
     const bool relaxed       = cfg.spec_relaxed_tau > 0.0f;
 
+    pdl_wait();
+    const unsigned long long* partial_keys = pdl_coherent(workspace.partial_keys);
+
     if (greedy && !penalties && !relaxed) {
+        pdl_trigger();
         if (tid == 0 && col == 0) {
+            const std::int32_t* targets = pdl_coherent(target_tokens);
             int a = 0;
-            while (a < extent && target_tokens[a] == drafts[a]) { ++a; }
-            speculative_store_accept_result(drafts, k, a, target_tokens[a], length, anchor,
-                                            licensed_tokens, licensed_count, accepted, cfg);
+            while (a < extent && targets[a] == drafts[a]) { ++a; }
+            speculative_store_accept_result(drafts, k, a, targets[a], in_length, length, anchor,
+                                            licensed_tokens, licensed_count, accepted, commit_out,
+                                            cfg);
         }
         return;
     }
@@ -168,7 +171,7 @@ __launch_bounds__(kSamplerGroupBlock) __global__ void speculative_sampling_group
         unsigned long long best = 0ull;
         for (int t = tid; t < num_tiles; t += kSamplerGroupBlock) {
             const unsigned long long key =
-                workspace.partial_keys[sampling_partial_offset(workspace, col, t, 0)];
+                partial_keys[sampling_partial_offset(workspace, col, t, 0)];
             if (key > best) best = key;
         }
         best = sampling_block_max_key(best, greedy_warp_keys);
@@ -181,29 +184,20 @@ __launch_bounds__(kSamplerGroupBlock) __global__ void speculative_sampling_group
         unsigned long long top20 = 0ull;
         for (int t = warp; t < num_tiles; t += (kSamplerGroupBlock / 32)) {
             const unsigned long long cand =
-                (lane < cap)
-                    ? workspace.partial_keys[sampling_partial_offset(workspace, col, t, lane)]
-                    : 0ull;
-            top20 = sampling_warp_merge_top20(top20, cand, lane);
+                (lane < cap) ? partial_keys[sampling_partial_offset(workspace, col, t, lane)]
+                             : 0ull;
+            top20 = sampling_warp_merge_top20(top20, cand, cap, lane);
         }
         __shared__ unsigned long long smem[kSamplerGroupBlock / 32][kSamplerCandidateCap];
-        if (lane < kSamplerCandidateCap) smem[warp][lane] = top20;
-        __syncthreads();
-        if (warp == 0) {
-            unsigned long long merged = (lane < kSamplerCandidateCap) ? smem[0][lane] : 0ull;
-#pragma unroll
-            for (int w = 1; w < kSamplerGroupBlock / 32; ++w) {
-                const unsigned long long cand =
-                    (lane < kSamplerCandidateCap) ? smem[w][lane] : 0ull;
-                merged = sampling_warp_merge_top20(merged, cand, lane);
-            }
-            if (lane < cap) {
-                cand_val[lane] = sampling_key_float(merged);
-                cand_idx[lane] = sampling_key_index(merged);
-            }
+        const unsigned long long merged =
+            sampling_block_merge_top20<kSamplerGroupBlock / 32>(top20, cap, warp, lane, smem);
+        if (warp == 0 && lane < cap) {
+            cand_val[lane] = sampling_key_float(merged);
+            cand_idx[lane] = sampling_key_index(merged);
         }
         __syncthreads();
     }
+    pdl_trigger();
 
     if (greedy && !relaxed) {
         if (tid == 0) {
@@ -224,8 +218,9 @@ __launch_bounds__(kSamplerGroupBlock) __global__ void speculative_sampling_group
                     tstar = selected;
                     break;
                 }
-                speculative_store_accept_result(drafts, k, a, tstar, length, anchor,
-                                                licensed_tokens, licensed_count, accepted, cfg);
+                speculative_store_accept_result(drafts, k, a, tstar, in_length, length, anchor,
+                                                licensed_tokens, licensed_count, accepted,
+                                                commit_out, cfg);
                 *workspace.speculative_finalize_count = 0;
             }
         }
@@ -252,7 +247,7 @@ __launch_bounds__(kSamplerGroupBlock) __global__ void speculative_sampling_group
         const int done_cols = atomicAdd(workspace.speculative_finalize_count, 1) + 1;
         if (done_cols == extent + 1) {
             __threadfence();
-            const int L        = *length;
+            const int L        = in_length != nullptr ? *in_length : *length;
             const bool coupled = draft_dist != nullptr && draft_kind != nullptr && *draft_kind != 0;
             int a              = 0;
             int tstar          = 0;
@@ -356,8 +351,9 @@ __launch_bounds__(kSamplerGroupBlock) __global__ void speculative_sampling_group
                     tstar = sampling_pick_from_support(dist_idx, dist_prob, n, -1, u);
                 }
             }
-            speculative_store_accept_result(drafts, k, a, tstar, length, anchor, licensed_tokens,
-                                            licensed_count, accepted, cfg);
+            speculative_store_accept_result(drafts, k, a, tstar, in_length, length, anchor,
+                                            licensed_tokens, licensed_count, accepted, commit_out,
+                                            cfg);
             *workspace.speculative_finalize_count = 0;
         }
     }
@@ -398,26 +394,27 @@ void speculative_accept(const std::int32_t* target_tokens, const float* logits,
                         std::int32_t* licensed_tokens, std::int32_t* licensed_count,
                         std::int32_t* accepted, void* workspace, std::size_t workspace_bytes,
                         cudaStream_t stream, const DraftDistribution* draft_dist,
-                        const std::int32_t* draft_kind) {
+                        const std::int32_t* draft_kind, const std::int32_t* in_length,
+                        std::int32_t* commit_out) {
     check_drafts(token_domain, k, "speculative_accept");
     const std::int32_t cols              = k + 1;
     const SamplingWorkspaceLayout layout = make_sampling_workspace_layout(token_domain, cols);
     if (workspace_bytes < layout.bytes) {
         throw std::invalid_argument("speculative_accept: workspace too small");
     }
-    const std::int32_t partial_blocks = sampler_partial_blocks(token_domain);
-    const std::int32_t num_tiles      = partial_blocks < 64 ? partial_blocks : 64;
-    const SamplingWorkspace scratch   = layout.bind(workspace);
+    const std::int32_t num_tiles    = sampler_num_tiles(token_domain, cols);
+    const SamplingWorkspace scratch = layout.bind(workspace);
     const dim3 partial_grid(static_cast<unsigned int>(num_tiles),
                             static_cast<unsigned int>(cols));
-    speculative_sampling_partial_topk_kernel<<<partial_grid, kSamplerBlock, 0, stream>>>(
-        logits, drafts, current_extent, config, token_domain, dims::kVocab, k, num_tiles, scratch);
-    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(pdl_launch(speculative_sampling_partial_topk_kernel, partial_grid,
+                          dim3(kSamplerBlock), 0, stream, logits, drafts, current_extent, config,
+                          token_domain, dims::kVocab, k, num_tiles, scratch));
     const dim3 final_grid(1u, static_cast<unsigned int>(cols));
-    speculative_sampling_group_finalize_kernel<<<final_grid, kSamplerGroupBlock, 0, stream>>>(
-        target_tokens, drafts, current_extent, length, anchor, licensed_tokens, licensed_count,
-        accepted, config, token_domain, k, num_tiles, scratch, draft_dist, draft_kind);
-    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(pdl_launch(speculative_sampling_group_finalize_kernel, final_grid,
+                          dim3(kSamplerGroupBlock), 0, stream, target_tokens, drafts,
+                          current_extent, in_length, length, anchor, licensed_tokens,
+                          licensed_count, accepted, commit_out, config, token_domain, k, num_tiles,
+                          scratch, draft_dist, draft_kind));
 }
 
 } // namespace qwengine::kernels

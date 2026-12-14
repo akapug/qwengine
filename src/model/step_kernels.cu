@@ -18,15 +18,21 @@ __global__ void copy16_kernel(int4* dst, const int4* src, int n) {
 }
 
 __global__ void finish_single_kernel(const StepInDev* in, StepOutDev* out) {
+  kernels::pdl_trigger();
   if (threadIdx.x != 0) return;
+  kernels::pdl_wait();
+  const int32_t tok = kernels::pdl_coherent(out)->licensed[0];
   out->licensed_count = 1;
   out->accepted = 0;
-  out->anchor = out->licensed[0];
+  out->anchor = tok;
   out->length = in->length + 1;
 }
 
 __global__ void set_commit_kernel(const StepOutDev* out, kernels::GdnStepControl* control) {
-  if (threadIdx.x == 0) control->commit = out->accepted + 1;
+  kernels::pdl_trigger();
+  if (threadIdx.x != 0) return;
+  kernels::pdl_wait();
+  control->commit = kernels::pdl_coherent(out)->accepted + 1;
 }
 
 __global__ void logit_gaps_kernel(const float* logits, StepOutDev* out) {
@@ -515,8 +521,7 @@ void step_copy(void* dst, const void* src, std::size_t bytes, cudaStream_t s) {
 }
 
 void step_finish_single(const StepInDev* in, StepOutDev* out, cudaStream_t s) {
-  finish_single_kernel<<<1, 32, 0, s>>>(in, out);
-  CUDA_CHECK(cudaGetLastError());
+  CUDA_CHECK(kernels::pdl_launch(finish_single_kernel, dim3(1), dim3(32), 0, s, in, out));
 }
 
 void step_logit_gaps(const float* logits, int32_t rows, StepOutDev* out, cudaStream_t s) {
@@ -556,8 +561,7 @@ void step_draft_confidence(const kernels::DraftDistribution* dists, StepOutDev* 
 }
 
 void step_set_gdn_commit(const StepOutDev* out, kernels::GdnStepControl* control, cudaStream_t s) {
-  set_commit_kernel<<<1, 32, 0, s>>>(out, control);
-  CUDA_CHECK(cudaGetLastError());
+  CUDA_CHECK(kernels::pdl_launch(set_commit_kernel, dim3(1), dim3(32), 0, s, out, control));
 }
 
 void step_record_gdn_pending(const StepOutDev* out, kernels::GdnPendingFold* pending,
