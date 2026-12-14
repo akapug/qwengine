@@ -256,6 +256,15 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
         }
         __syncthreads();
 
+        auto release_stage = [&]() {
+            __syncthreads();
+            const int next_k_tile = k_tile + S;
+            if (next_k_tile < TILES_K) {
+                stage_inputs(stage, next_k_tile);
+                cp_commit();
+            }
+        };
+
         auto load_fragments = [&](int k_step, unsigned(&a_fragments)[Schedule::kMmaTokens][4],
                                   unsigned(&b_fragments)[Schedule::kMmaRows][2]) {
 #pragma unroll
@@ -364,6 +373,9 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
                             for (int r = 0; r < kRowGrp; ++r) {
                                 load_b(sb * 2 + 1, rg + r, b_frag[1][r]);
                             }
+                            if (sb == kSubBlocks - 1 && rg + kRowGrp >= Schedule::kMmaRows) {
+                                release_stage();
+                            }
                         }
 #pragma unroll
                         for (int mma_token = 0; mma_token < Schedule::kMmaTokens; ++mma_token) {
@@ -460,6 +472,9 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
                             for (int r = 0; r < kRowGrp; ++r) {
                                 load_b(sb * 2 + 1, rg + r, b_frag[1][r]);
                             }
+                            if (sb == kSubBlocks - 1 && rg + kRowGrp >= Schedule::kMmaRows) {
+                                release_stage();
+                            }
                         }
 #pragma unroll
                         for (int mma_token = 0; mma_token < Schedule::kMmaTokens; ++mma_token) {
@@ -540,11 +555,8 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
             }
         }
 
-        __syncthreads();
-        const int next_k_tile = k_tile + S;
-        if (next_k_tile < TILES_K) {
-            stage_inputs(stage, next_k_tile);
-            cp_commit();
+        if constexpr (!is_block_scaled_mma_mode(Mode)) {
+            release_stage();
         }
     }
 
