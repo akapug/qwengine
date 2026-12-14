@@ -825,9 +825,9 @@ void Forward::dflash_draft_block(const int32_t* anchor_dev, const int32_t* pos0_
         }
     };
     if (aux) {
+        if (use_short) launch_supp(aux);
         dense(ws.dflash_n, S, df.selector().hidden_projection, k::linear_store_f32(ws.dflash_g),
               aux);
-        if (use_short) launch_supp(aux);
     }
     if (use_short) {
         draft_head(ws.dflash_n, S, ws.logits, s);
@@ -835,12 +835,17 @@ void Forward::dflash_draft_block(const int32_t* anchor_dev, const int32_t* pos0_
             dense(ws.dflash_n, S, df.selector().hidden_projection,
                   k::linear_store_f32(ws.dflash_g), s);
             launch_supp(s);
+            k::dflash_topk16(ws.logits, S, vocab, idmap, ws.dflash_topk_ws, ws.dflash_topk_vals,
+                             ws.dflash_topk_ids, s, ws.dflash_supp_logits, ws.dflash_supp_ids,
+                             ws.dflash_supp_count);
         } else {
+            // Stage 1 only scans ws.logits: overlap it via PDL behind draft_head before joining aux.
+            k::dflash_topk16_stage1(ws.logits, S, vocab, ws.dflash_topk_ws, s);
             join_aux(s);
+            k::dflash_topk16_stage2(ws.dflash_topk_ws, S, idmap, ws.dflash_topk_vals,
+                                    ws.dflash_topk_ids, s, ws.dflash_supp_logits,
+                                    ws.dflash_supp_ids, ws.dflash_supp_count);
         }
-        k::dflash_topk16(ws.logits, S, vocab, idmap, ws.dflash_topk_ws, ws.dflash_topk_vals,
-                         ws.dflash_topk_ids, s, ws.dflash_supp_logits, ws.dflash_supp_ids,
-                         ws.dflash_supp_count);
     } else {
         lm_head(ws.dflash_n, S, ws.logits, s);
         k::dflash_topk16(ws.logits, S, vocab, idmap, ws.dflash_topk_ws, ws.dflash_topk_vals,

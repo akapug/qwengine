@@ -12,7 +12,9 @@ namespace qwengine::model {
 namespace {
 
 __global__ void copy16_kernel(int4* dst, const int4* src, int n) {
-  for (int i = int(threadIdx.x); i < n; i += int(blockDim.x)) dst[i] = src[i];
+  kernels::pdl_wait();
+  const int4* sc = kernels::pdl_coherent(src);
+  for (int i = int(threadIdx.x); i < n; i += int(blockDim.x)) dst[i] = sc[i];
 }
 
 __global__ void finish_single_kernel(const StepInDev* in, StepOutDev* out) {
@@ -62,10 +64,12 @@ __global__ void mtp_transition_kernel(const StepInDev* in, const StepOutDev* out
 
 __global__ void record_gdn_pending_kernel(const StepOutDev* out,
                                           kernels::GdnPendingFold* pending) {
+  kernels::pdl_trigger();
   const int32_t prev_commit = pending[0].commit;
   const int32_t prev_bank   = pending[0].bank;
   const int32_t write_bank  = (prev_commit > 0) ? (prev_bank ^ 1) : 0;
-  pending[0].commit         = out->licensed_count;
+  kernels::pdl_wait();
+  pending[0].commit         = kernels::pdl_coherent(out)->licensed_count;
   pending[0].bank           = write_bank;
 }
 
@@ -506,8 +510,8 @@ __global__ void log_softmax_gather_kernel(const float* __restrict__ logits, int3
 
 void step_copy(void* dst, const void* src, std::size_t bytes, cudaStream_t s) {
   if (bytes % 16 != 0) throw std::invalid_argument("step_copy: size must be a multiple of 16");
-  copy16_kernel<<<1, 32, 0, s>>>(static_cast<int4*>(dst), static_cast<const int4*>(src), int(bytes / 16));
-  CUDA_CHECK(cudaGetLastError());
+  CUDA_CHECK(kernels::pdl_launch(copy16_kernel, dim3(1), dim3(32), 0, s, static_cast<int4*>(dst),
+                                 static_cast<const int4*>(src), int(bytes / 16)));
 }
 
 void step_finish_single(const StepInDev* in, StepOutDev* out, cudaStream_t s) {
@@ -522,10 +526,12 @@ void step_logit_gaps(const float* logits, int32_t rows, StepOutDev* out, cudaStr
 
 __global__ void draft_confidence_kernel(const kernels::DraftDistribution* dists, StepOutDev* out,
                                         int32_t slots) {
+  kernels::pdl_trigger();
   const int j = threadIdx.x;
   if (j >= slots) return;
-  const kernels::DraftDistribution& d = dists[j];
-  const int32_t token = out->mtp_drafts[j];
+  kernels::pdl_wait();
+  const kernels::DraftDistribution& d = kernels::pdl_coherent(dists)[j];
+  const int32_t token = kernels::pdl_coherent(out)->mtp_drafts[j];
   float conf = 1.0f;
   float expected = 1.0f;
   if (d.n < 0) {
@@ -545,8 +551,8 @@ __global__ void draft_confidence_kernel(const kernels::DraftDistribution* dists,
 
 void step_draft_confidence(const kernels::DraftDistribution* dists, StepOutDev* out, int32_t slots,
                            cudaStream_t s) {
-  draft_confidence_kernel<<<1, 32, 0, s>>>(dists, out, slots);
-  CUDA_CHECK(cudaGetLastError());
+  CUDA_CHECK(kernels::pdl_launch(draft_confidence_kernel, dim3(1), dim3(32), 0, s, dists, out,
+                                 slots));
 }
 
 void step_set_gdn_commit(const StepOutDev* out, kernels::GdnStepControl* control, cudaStream_t s) {
@@ -557,8 +563,7 @@ void step_set_gdn_commit(const StepOutDev* out, kernels::GdnStepControl* control
 void step_record_gdn_pending(const StepOutDev* out, kernels::GdnPendingFold* pending,
                              cudaStream_t s) {
   if (pending == nullptr) return;
-  record_gdn_pending_kernel<<<1, 1, 0, s>>>(out, pending);
-  CUDA_CHECK(cudaGetLastError());
+  CUDA_CHECK(kernels::pdl_launch(record_gdn_pending_kernel, dim3(1), dim3(1), 0, s, out, pending));
 }
 
 void step_clear_gdn_pending(kernels::GdnPendingFold* pending, cudaStream_t s) {

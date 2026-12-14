@@ -150,6 +150,13 @@ void dflash_score_supplement_bf16(const __nv_bfloat16* x, std::int32_t rows,
 // If `id_map != nullptr`, remaps output ids via `id_map[v]`.
 // If `supp_logits != nullptr`, also merges the `*supp_count_dev` supplement candidates
 // `(supp_logits[row][j], supp_ids[j])` into the exact global-ID top-16.
+void dflash_topk16_stage1(const float* logits, std::int32_t rows, std::int32_t vocab,
+                          unsigned long long* tile_ws, cudaStream_t stream);
+void dflash_topk16_stage2(const unsigned long long* tile_ws, std::int32_t rows,
+                          const std::int32_t* id_map, float* out_vals, std::int32_t* out_ids,
+                          cudaStream_t stream, const float* supp_logits = nullptr,
+                          const std::int32_t* supp_ids = nullptr,
+                          const std::int32_t* supp_count_dev = nullptr);
 void dflash_topk16(const float* logits, std::int32_t rows, std::int32_t vocab,
                    const std::int32_t* id_map, unsigned long long* tile_ws, float* out_vals,
                    std::int32_t* out_ids, cudaStream_t stream,
