@@ -1783,17 +1783,45 @@ void launch(const QsaKvCache& cache, const __nv_bfloat16* q, const __nv_bfloat16
     } else if constexpr (kHalfGroup && Format != QsaKvFormat::BF16) {
         constexpr int32_t kDenseMaxPos = qsa::kTopBlocks * qsa::kBlock + qsa::kBlock - 2;  // 2050
         if constexpr (Format == QsaKvFormat::K8V8) {
-            // Use the 4-query dense kernel when the entire chunk is dense (all keys contiguous per
-            // 32-key half-page, 2x fewer KV loads/unpacks). Mixed dense+sparse chunks stay in one
-            // reverse-LPT pair launch so short dense CTAs fill the sparse wave tail with zero drain.
-            if (first_pos >= 0 && first_pos + tokens - 1 <= kDenseMaxPos && tokens >= 4) {
-                const dim3 quad_grid(static_cast<unsigned>((tokens + 3) / 4), qsa::kKvHeads, 1u);
-                qsa_attention_quad_dense_k8v8_kernel<<<quad_grid, dim3(kQuadThreads),
-                                                       QuadDenseSharedLayout::bytes, stream>>>(
-                    planes, q, qkv, positions, tokens, out);
+            int32_t offset = 0;
+            if (first_pos >= 0 && first_pos <= kDenseMaxPos) {
+                const int32_t dense_avail = std::min(tokens, kDenseMaxPos - first_pos + 1);
+                const int32_t dense_n =
+                    (dense_avail == tokens) ? tokens : (dense_avail >= 256 ? (dense_avail & ~3) : 0);
+                if (dense_n >= 4) {
+                    const dim3 quad_grid(static_cast<unsigned>((dense_n + 3) / 4), qsa::kKvHeads,
+                                         1u);
+                    qsa_attention_quad_dense_k8v8_kernel<<<quad_grid, dim3(kQuadThreads),
+                                                           QuadDenseSharedLayout::bytes, stream>>>(
+                        planes, q, qkv, positions, dense_n, out);
+                    CUDA_CHECK(cudaGetLastError());
+                    offset = dense_n;
+                }
+            }
+            const int32_t rem = tokens - offset;
+            if (rem <= 0) return;
+            const __nv_bfloat16* q_rem =
+                q + static_cast<std::int64_t>(offset) * qsa::kHeads * kD;
+            const __nv_bfloat16* qkv_rem = qkv + static_cast<std::int64_t>(offset) * qsa::kQkvLd;
+            const int32_t* pos_rem       = positions + offset;
+            const int32_t* sel_rem =
+                selected + static_cast<std::int64_t>(offset) * qsa::kTopBlocks;
+            const int32_t* cnt_rem = counts + offset;
+            __nv_bfloat16* out_rem = out + static_cast<std::int64_t>(offset) * qsa::kOutLd;
+            if (rem >= 2) {
+                const dim3 pair_grid(static_cast<unsigned>((rem + 1) / 2), qsa::kKvHeads, 1u);
+                qsa_attention_pair_kernel<Format><<<pair_grid, dim3(kThreads),
+                                                    PairSharedLayout::bytes_k8v8, stream>>>(
+                    planes, q_rem, qkv_rem, pos_rem, sel_rem, cnt_rem, rem, out_rem);
                 CUDA_CHECK(cudaGetLastError());
                 return;
             }
+            const dim3 rem_grid(static_cast<unsigned>(rem), qsa::kKvHeads, 1u);
+            CUDA_CHECK(pdl_launch(qsa_attention_kernel<Format, false>, rem_grid, dim3(kThreads),
+                                  kAttnSmem, stream, planes, q_rem, qkv_rem, pos_rem, sel_rem,
+                                  cnt_rem, 1, static_cast<float*>(nullptr),
+                                  static_cast<float*>(nullptr), out_rem));
+            return;
         }
         if (tokens >= 2) {
             const dim3 pair_grid(static_cast<unsigned>((tokens + 1) / 2), qsa::kKvHeads, 1u);
