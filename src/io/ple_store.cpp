@@ -421,7 +421,7 @@ void PleStore::stop_prewarm() {
 void PleStore::ensure_gather_pool() {
     if (!workers_.empty()) return;
     const unsigned hw       = std::thread::hardware_concurrency();
-    const std::size_t count = std::clamp<std::size_t>(hw ? hw : 8U, 4U, 8U);
+    const std::size_t count = std::clamp<std::size_t>(hw ? hw : 8U, 4U, 16U);
     pool_stop_              = false;
     workers_.reserve(count);
     for (std::size_t w = 0; w < count; ++w) {
