@@ -441,15 +441,36 @@ StepResult StepRunner::step(int32_t anchor, std::span<const int32_t> drafts, boo
         CUDA_CHECK(cudaStreamSynchronize(s));
     }
     const auto t0 = std::chrono::steady_clock::now();
+    const bool overlap_ple = !rt_.ple_in_vram() && async_ple_;
+    // Kick off parallel host PLE gather BEFORE sync_dflash_supplement + CUDA graph launch so
+    // worker threads resolve minor page faults and gather rows concurrently with launch + Layer 0.
+    struct PleAsyncGuard {
+        io::PleStore* store      = nullptr;
+        volatile uint32_t* flag  = nullptr;
+        uint32_t seq             = 0;
+        bool started             = false;
+        bool launched            = false;
+        ~PleAsyncGuard() {
+            if (started) store->gather_tokens_finish();
+            if (launched) {
+                std::atomic_thread_fence(std::memory_order_release);
+                *flag = seq;
+            }
+        }
+    } ple_guard{&rt_.ple_store(), ple_ready_host_, ple_seq, false, false};
+
+    if (rt_.ple_in_vram()) {
+        rt_.ple_store().note_lookups(static_cast<std::uint64_t>(T) * io::kNgramHeads);
+    } else if (overlap_ple) {
+        rt_.ple_store().gather_tokens_begin(in_host_->tokens, T, rt_.ngram_history(),
+                                            rt_.ple_staging_host());
+        ple_guard.started = true;
+    } else {
+        rt_.ple_store().gather_tokens(in_host_->tokens, T, rt_.ngram_history(), rt_.ple_staging_host());
+    }
     if (dflash_) {
         rt_.note_dflash_tokens(std::span<const int32_t>(&anchor, 1));
         rt_.sync_dflash_supplement(s);
-    }
-    const bool overlap_ple = !rt_.ple_in_vram() && async_ple_;
-    if (rt_.ple_in_vram()) {
-        rt_.ple_store().note_lookups(static_cast<std::uint64_t>(T) * io::kNgramHeads);
-    } else if (!overlap_ple) {
-        rt_.ple_store().gather_tokens(in_host_->tokens, T, rt_.ngram_history(), rt_.ple_staging_host());
     }
     if (graph) {
         graph_slot->launch(s);
@@ -457,20 +478,14 @@ StepResult StepRunner::step(int32_t anchor, std::span<const int32_t> drafts, boo
         enqueue_step(T, s, draft);
     }
     if (overlap_ple) {
-        // Overlap host RAM PLE gather behind Layer 0 (GR + GDN + MoE) GPU execution; RAII guard
-        // ensures the GPU ready flag is always released even if an exception unwinds.
-        struct PleSignalGuard {
-            volatile uint32_t* flag;
-            uint32_t seq;
-            ~PleSignalGuard() {
-                std::atomic_thread_fence(std::memory_order_release);
-                *flag = seq;
-            }
-        } signal_guard{ple_ready_host_, ple_seq};
+        ple_guard.launched = true;
         // Flush graph submission to the GPU immediately so Layer 0 runs concurrently with gather.
         (void)cudaStreamQuery(s);
-        rt_.ple_store().gather_tokens(in_host_->tokens, T, rt_.ngram_history(),
-                                      rt_.ple_staging_host());
+        rt_.ple_store().gather_tokens_finish();
+        ple_guard.started = false;
+        std::atomic_thread_fence(std::memory_order_release);
+        *ple_ready_host_   = ple_seq;
+        ple_guard.launched = false;
     }
     CUDA_CHECK(cudaStreamSynchronize(s));
     const double secs =

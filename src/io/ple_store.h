@@ -110,6 +110,13 @@ public:
     void gather_tokens(const std::int32_t* tokens, int T, const NgramHistory& history,
                        std::uint8_t* staging);
 
+    // Asynchronous small-batch gather (T <= 16): computes row IDs and dispatches worker threads
+    // immediately so minor page faults / DRAM gathers overlap with CUDA graph launch + Layer 0.
+    // Call gather_tokens_finish() to help finish any remaining rows and wait for completion.
+    void gather_tokens_begin(const std::int32_t* tokens, int T, const NgramHistory& history,
+                             std::uint8_t* staging);
+    void gather_tokens_finish();
+
 private:
     struct MappedFile {
         std::filesystem::path path;
@@ -128,28 +135,36 @@ private:
     void stop_prewarm();
     void gather_slice(const std::uint64_t* ids, std::uint8_t* staging, std::size_t begin,
                       std::size_t end) const noexcept;
+    void run_work_steal(const std::uint64_t* ids, std::uint8_t* staging, std::size_t total,
+                        std::size_t chunk) noexcept;
 
     PleParams params_{};
-    bool int4_                 = false;
-    std::size_t row_bytes_     = kNgramRowBytes;
-    void* resident_buf_        = nullptr;
+    bool int4_                  = false;
+    std::size_t row_bytes_      = kNgramRowBytes;
+    std::uint64_t shard_rcp_    = 0;
+    void* resident_buf_         = nullptr;
     std::size_t resident_bytes_ = 0;
     std::vector<MappedFile> mappings_;
     std::vector<ShardLocation> shard_locs_;
     std::vector<const std::uint8_t*> shard_base_;  // [128] pointers into mmap'd files
     std::uint64_t lookups_ = 0;
 
-    // Lightweight persistent worker pool for parallel prefill gathers (T >= 64).
+    // Lightweight persistent work-stealing worker pool for parallel PLE gathers.
+    static constexpr int kAsyncMaxT = 16;
     std::mutex pool_mu_;
     std::condition_variable pool_cv_;
-    std::condition_variable pool_done_cv_;
     std::vector<std::thread> workers_;
-    bool pool_stop_              = false;
-    std::uint64_t job_gen_       = 0;
-    std::size_t workers_pending_ = 0;
-    const std::uint64_t* job_ids_ = nullptr;
-    std::uint8_t* job_staging_    = nullptr;
-    std::size_t job_total_        = 0;
+    bool pool_stop_                       = false;
+    std::uint64_t job_gen_                = 0;
+    const std::uint64_t* job_ids_         = nullptr;
+    std::uint8_t* job_staging_            = nullptr;
+    std::size_t job_total_                = 0;
+    std::size_t job_chunk_                = 64;
+    std::atomic<std::size_t> job_next_{0};
+    std::atomic<std::size_t> job_done_{0};
+    std::atomic<std::size_t> workers_left_{0};
+    std::uint64_t async_ids_[kAsyncMaxT * kNgramHeads]{};
+    bool async_active_                    = false;
 
     // Non-blocking idle-only page-cache pre-warmer for host-RAM mode.
     std::atomic<bool> prewarm_stop_{false};
