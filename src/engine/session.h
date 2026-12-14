@@ -19,6 +19,8 @@
 #include "core/arena.h"
 #include "io/ple_store.h"
 
+#include <cuda_runtime.h>
+
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -46,6 +48,13 @@ inline constexpr std::int32_t kSnapshotInterval = 4096;
 class SessionStore {
 public:
     explicit SessionStore(std::uint32_t slots);
+    ~SessionStore();
+    SessionStore(const SessionStore&)            = delete;
+    SessionStore& operator=(const SessionStore&) = delete;
+
+    // Pre-allocates one pinned snapshot slot at startup so the first request's TTFT does not
+    // stall on cudaHostAlloc.
+    void preallocate(std::size_t snapshot_bytes);
 
     struct Entry {
         std::int32_t position = 0;
@@ -97,6 +106,11 @@ public:
     // used one. Returns false when no pinned buffer could be allocated.
     bool take(model::ModelRuntime& rt);
 
+    // Begins an asynchronous D2H snapshot on rt.bg_stream() (overlapping with first_token()).
+    // Caller MUST call sync_async() before any subsequent kernel mutates snapshot_regions().
+    bool take_async(model::ModelRuntime& rt);
+    void sync_async();
+
     // Drops snapshots with position > `position` (their state is past a divergence point).
     void drop_above(std::int32_t position);
     void clear() { drop_above(0); }
@@ -120,6 +134,9 @@ private:
     std::vector<Entry> entries_;
     std::vector<std::unique_ptr<PinnedHostBuffer>> free_;
     std::vector<Branch> branches_;
+    cudaEvent_t async_ready_ = nullptr;
+    cudaEvent_t async_done_  = nullptr;
+    bool pending_async_      = false;
 };
 
 } // namespace qwengine::engine

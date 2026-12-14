@@ -23,6 +23,37 @@ SessionStore::SessionStore(std::uint32_t slots) : slots_(slots) {
     }
 }
 
+SessionStore::~SessionStore() {
+    if (pending_async_ && async_done_ != nullptr) {
+        cudaEventSynchronize(async_done_);
+        pending_async_ = false;
+    }
+    if (async_ready_ != nullptr) cudaEventDestroy(async_ready_);
+    if (async_done_ != nullptr) cudaEventDestroy(async_done_);
+}
+
+void SessionStore::preallocate(std::size_t snapshot_bytes) {
+    if (slots_ == 0 || snapshot_bytes == 0 || !free_.empty() || !entries_.empty()) return;
+    try {
+        free_.push_back(std::make_unique<PinnedHostBuffer>(snapshot_bytes));
+    } catch (const std::exception& error) {
+        spdlog::warn("session snapshot preallocation failed: {}", error.what());
+    }
+}
+
+void SessionStore::sync_async() {
+    if (!pending_async_) return;
+    if (async_done_ != nullptr) {
+        const cudaError_t err = cudaEventSynchronize(async_done_);
+        if (err != cudaSuccess) {
+            pending_async_ = false;
+            throw std::runtime_error(std::string("session async snapshot sync failed: ") +
+                                     cudaGetErrorString(err));
+        }
+    }
+    pending_async_ = false;
+}
+
 std::size_t common_prefix(std::span<const std::int32_t> a,
                           std::span<const std::int32_t> b) noexcept {
     const std::size_t n = std::min(a.size(), b.size());
@@ -54,6 +85,7 @@ std::int32_t SessionStore::preview_live_reuse(std::size_t lcp, std::size_t promp
 
 std::int32_t SessionStore::restore_best(model::ModelRuntime& rt, std::size_t lcp,
                                         std::size_t prompt_len) {
+    sync_async();
     std::vector<std::int32_t> positions;
     positions.reserve(entries_.size());
     for (const Entry& e : entries_) positions.push_back(e.position);
@@ -83,6 +115,7 @@ SessionStore::find_best_branch(std::span<const std::int32_t> prompt) const {
 
 bool SessionStore::park_branch(const model::ModelRuntime& rt, std::span<const std::int32_t> seq,
                                std::uint64_t protect_branch_id) {
+    sync_async();
     if (slots_ == 0 || branch_budget_bytes_ == 0) return false;
     const std::int32_t pos = rt.position();
     if (pos < kMinBranchPosition || static_cast<std::size_t>(pos) >= seq.size()) return false;
@@ -135,6 +168,7 @@ bool SessionStore::park_branch(const model::ModelRuntime& rt, std::span<const st
 }
 
 std::int32_t SessionStore::restore_branch(model::ModelRuntime& rt, std::uint64_t branch_id) {
+    sync_async();
     auto it = std::find_if(branches_.begin(), branches_.end(),
                            [branch_id](const Branch& b) { return b.id == branch_id; });
     if (it == branches_.end()) return 0;
@@ -147,6 +181,7 @@ std::int32_t SessionStore::restore_branch(model::ModelRuntime& rt, std::uint64_t
 }
 
 bool SessionStore::take(model::ModelRuntime& rt) {
+    sync_async();
     if (slots_ == 0) return false;
     const std::int32_t position = rt.position();
     if (position <= 0) return false;
@@ -184,7 +219,54 @@ bool SessionStore::take(model::ModelRuntime& rt) {
     return true;
 }
 
+bool SessionStore::take_async(model::ModelRuntime& rt) {
+    sync_async();
+    if (slots_ == 0) return false;
+    const std::int32_t position = rt.position();
+    if (position <= 0) return false;
+    Entry* target = nullptr;
+    for (Entry& e : entries_) {
+        if (e.position == position) target = &e;
+    }
+    if (target == nullptr) {
+        if (entries_.size() < slots_) {
+            std::unique_ptr<PinnedHostBuffer> buffer;
+            if (!free_.empty()) {
+                buffer = std::move(free_.back());
+                free_.pop_back();
+            } else {
+                try {
+                    buffer = std::make_unique<PinnedHostBuffer>(rt.snapshot_bytes());
+                } catch (const std::exception& error) {
+                    spdlog::warn("session snapshot buffer allocation failed: {}", error.what());
+                    return false;
+                }
+            }
+            entries_.push_back(Entry{.buffer = std::move(buffer)});
+            target = &entries_.back();
+        } else {
+            target = &*std::min_element(entries_.begin(), entries_.end(),
+                                        [](const Entry& a, const Entry& b) {
+                                            return a.last_use < b.last_use;
+                                        });
+        }
+    }
+    if (async_ready_ == nullptr) {
+        if (cudaEventCreateWithFlags(&async_ready_, cudaEventDisableTiming) != cudaSuccess ||
+            cudaEventCreateWithFlags(&async_done_, cudaEventDisableTiming) != cudaSuccess) {
+            return take(rt);
+        }
+    }
+    rt.snapshot_to_async(target->buffer->data(), async_ready_, async_done_);
+    target->position = position;
+    target->history  = rt.ngram_history();
+    target->last_use = ++clock_;
+    pending_async_   = true;
+    return true;
+}
+
 void SessionStore::drop_above(std::int32_t position) {
+    sync_async();
     for (auto it = entries_.begin(); it != entries_.end();) {
         if (it->position > position) {
             free_.push_back(std::move(it->buffer));

@@ -361,7 +361,6 @@ StepResult StepRunner::first_token(int32_t length) {
     Forward& fwd   = rt_.forward();
     Workspace& ws  = rt_.ws();
     const auto t0  = std::chrono::steady_clock::now();
-    CUDA_CHECK(cudaStreamSynchronize(s));
     std::memset(in_host_, 0, sizeof(StepInDev));
     in_host_->positions[0] = rt_.position() - 1;
     in_host_->length       = length;

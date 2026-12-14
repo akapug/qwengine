@@ -409,7 +409,7 @@ void ModelRuntime::prefill_chunk(const int32_t* tokens, int32_t T, bool has_next
         }
     }
 
-    const bool async_pipe = (hooks == nullptr);
+    const bool async_pipe = (hooks == nullptr || (!hooks->after_layer && !hooks->on_logits));
     const int32_t slot    = async_pipe ? stage_slot_ : 0;
     if (async_pipe) {
         stage_slot_ ^= 1;
@@ -524,12 +524,33 @@ void ModelRuntime::snapshot_to(void* host) const {
         const int32_t hi = (p == 0) ? dims::kGdnLayers : core_gdn_hi;
         kernels::gdn_flush_pending(state_->gdn_pool(p), state_->gdn_records(p), 0, stream_, lo, hi);
     }
-    CUDA_CHECK(cudaStreamSynchronize(stream_));
     for (const auto& r : state_->snapshot_regions()) {
         CUDA_CHECK(cudaMemcpyAsync(dst, r.data, r.bytes, cudaMemcpyDeviceToHost, stream_));
         dst += (r.bytes + 255) / 256 * 256;
     }
     CUDA_CHECK(cudaStreamSynchronize(stream_));
+}
+
+void ModelRuntime::snapshot_to_async(void* host, cudaEvent_t ready_event,
+                                     cudaEvent_t done_event) const {
+    auto* dst = static_cast<unsigned char*>(host);
+    int32_t core_gdn_lo = 0, core_gdn_hi = dims::kGdnLayers;
+    if (loop_weights_.loaded()) {
+        core_gdn_lo = dims::gdn_index(loop_weights_.core_start());
+        core_gdn_hi = dims::gdn_index(loop_weights_.core_end());
+    }
+    for (int32_t p = 0; p < state_->num_loop_passes(); ++p) {
+        const int32_t lo = (p == 0) ? 0 : core_gdn_lo;
+        const int32_t hi = (p == 0) ? dims::kGdnLayers : core_gdn_hi;
+        kernels::gdn_flush_pending(state_->gdn_pool(p), state_->gdn_records(p), 0, stream_, lo, hi);
+    }
+    CUDA_CHECK(cudaEventRecord(ready_event, stream_));
+    CUDA_CHECK(cudaStreamWaitEvent(bg_stream_, ready_event, 0));
+    for (const auto& r : state_->snapshot_regions()) {
+        CUDA_CHECK(cudaMemcpyAsync(dst, r.data, r.bytes, cudaMemcpyDeviceToHost, bg_stream_));
+        dst += (r.bytes + 255) / 256 * 256;
+    }
+    CUDA_CHECK(cudaEventRecord(done_event, bg_stream_));
 }
 
 void ModelRuntime::restore_from(const void* host, int32_t position,
@@ -589,7 +610,6 @@ void ModelRuntime::snapshot_full_to(void* host, int32_t position) const {
         const int32_t hi = (p == 0) ? dims::kGdnLayers : core_gdn_hi;
         kernels::gdn_flush_pending(state_->gdn_pool(p), state_->gdn_records(p), 0, stream_, lo, hi);
     }
-    CUDA_CHECK(cudaStreamSynchronize(stream_));
     for (const auto& r : state_->snapshot_regions()) {
         CUDA_CHECK(cudaMemcpyAsync(dst, r.data, r.bytes, cudaMemcpyDeviceToHost, stream_));
         dst += (r.bytes + 255) / 256 * 256;

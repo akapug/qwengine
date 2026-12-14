@@ -425,6 +425,7 @@ void Engine::Impl::start_runtime() {
     controller_ = std::make_unique<engine::SpeculationController>(
         to_mode(options.speculative.backend), max_mtp, max_look);
     sessions_ = std::make_unique<engine::SessionStore>(options.snapshots);
+    sessions_->preallocate(rt_->snapshot_bytes());
 
     const auto& ws = rt_->weights().stats();
     std::lock_guard lock(mu);
@@ -496,6 +497,7 @@ void Engine::Impl::run(std::promise<void>* ready) {
         request->fail(std::make_exception_ptr(
             RequestError(RequestErrorKind::Unavailable, "engine is shutting down")));
     }
+    sessions_.reset();
     runner_.reset();
     rt_.reset();
 }
@@ -706,7 +708,11 @@ void Engine::Impl::process(RequestState& rq) {
             return;
         }
         local_.computed_prefill_tokens += std::uint64_t(n - reused);
-        sessions_->take(*rt_);  // prompt end
+        if (rt_->options().mtp) {
+            sessions_->take(*rt_);  // MTP first_token writes the MTP indexer ring
+        } else {
+            sessions_->take_async(*rt_);  // overlap prompt-end D2H copy with first_token()
+        }
 
         model::StepResult step         = runner_->first_token(n);
         t_first                        = Clock::now();
@@ -727,6 +733,8 @@ void Engine::Impl::process(RequestState& rq) {
                   mtp_conf_expected.begin());
         int mtp_available = step.mtp_count;
         decision          = feed(std::span<const TokenId>(&anchor, 1));
+        // Ensure the prompt-end D2H snapshot finishes before decode steps mutate GDN/PLE state.
+        sessions_->sync_async();
 
         const bool lookup_enabled = options.speculative.backend == SpeculativeBackend::Auto ||
                                     options.speculative.backend == SpeculativeBackend::Lookup;

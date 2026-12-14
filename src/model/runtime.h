@@ -128,6 +128,9 @@ public:
     // Session snapshots (GDN recurrent + conv, PLE conv, indexer raw-key rings).
     [[nodiscard]] std::size_t snapshot_bytes() const;
     void snapshot_to(void* host) const;
+    // Launches D2H snapshot asynchronously on bg_stream_ after stream_ reaches `ready_event`,
+    // recording `done_event` on bg_stream_ when all regions are copied into `host`.
+    void snapshot_to_async(void* host, cudaEvent_t ready_event, cudaEvent_t done_event) const;
     void restore_from(const void* host, int32_t position, const io::NgramHistory& history);
 
     // Full branch snapshots (non-position state + active [0..position) QSA KV & indexer planes).
