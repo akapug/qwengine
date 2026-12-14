@@ -246,7 +246,7 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
             }
         } else if constexpr (Schedule::kActivationAccess == Fp8SimtActivationAccess::TokenPacked &&
                              Schedule::kValuesPerLane >= 16 && kTile >= 5) {
-            // Stream activations in 8-element (uint4) chunks for wide token tiles (T >= 8),
+            // Stream activations in 8-element (uint4) chunks for wide token tiles (T >= 5),
             // cutting live activation registers from 64 to 32 with identical uint4 loads and
             // bit-exact FP32 FMA order.
             constexpr int kActChunks = Schedule::kValuesPerLane / 8;
@@ -389,15 +389,44 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
     const auto preloaded =
         simt_lane_preload<PairRows, kRows, kTile, Schedule::kKSplit>(
             output, row_policy, row_begin, token0, live_tokens, k_slice, lane);
+    if constexpr (kSlicePhases == 2 && kPreload == 1 && !H64) {
+        // Software-pipeline phase 1 weight loads ahead of phase 0 compute so DRAM latency hides
+        // behind phase 0 activations and FMAs.
+        Pack next_codes[kRows];
+        load_phase(1, next_codes, false);
+        run_phase(0, early[0]);
+        run_phase(1, next_codes);
+    } else if constexpr (kSlicePhases > kPreload && !H64) {
 #pragma unroll
-    for (int slice_phase = 0; slice_phase < kPreload; ++slice_phase) {
-        run_phase(slice_phase, early[slice_phase]);
-    }
+        for (int slice_phase = 0; slice_phase + 1 < kPreload; ++slice_phase) {
+            run_phase(slice_phase, early[slice_phase]);
+        }
+        Pack cur_codes[kRows];
+#pragma unroll
+        for (int r = 0; r < kRows; ++r) cur_codes[r] = early[kPreload - 1][r];
 #pragma unroll Schedule::kPhaseUnroll
-    for (int slice_phase = kPreload; slice_phase < kSlicePhases; ++slice_phase) {
-        Pack row_codes[kRows];
-        load_phase(slice_phase, row_codes, false);
-        run_phase(slice_phase, row_codes);
+        for (int slice_phase = kPreload - 1; slice_phase < kSlicePhases; ++slice_phase) {
+            Pack next_codes[kRows];
+            if (slice_phase + 1 < kSlicePhases) {
+                load_phase(slice_phase + 1, next_codes, false);
+            }
+            run_phase(slice_phase, cur_codes);
+            if (slice_phase + 1 < kSlicePhases) {
+#pragma unroll
+                for (int r = 0; r < kRows; ++r) cur_codes[r] = next_codes[r];
+            }
+        }
+    } else {
+#pragma unroll
+        for (int slice_phase = 0; slice_phase < kPreload; ++slice_phase) {
+            run_phase(slice_phase, early[slice_phase]);
+        }
+#pragma unroll Schedule::kPhaseUnroll
+        for (int slice_phase = kPreload; slice_phase < kSlicePhases; ++slice_phase) {
+            Pack row_codes[kRows];
+            load_phase(slice_phase, row_codes, false);
+            run_phase(slice_phase, row_codes);
+        }
     }
 
     static_assert(kTile <= 32);
