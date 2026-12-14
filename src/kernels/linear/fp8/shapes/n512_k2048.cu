@@ -33,6 +33,6 @@ void launch_a16(const Fp8Call& call) {
 
 const Fp8ShapeEntry kFp8N512K2048{
     512, 2048, kKind, launch_a16,
-    launch_fp8_a8<Geometry, kKind, Fp8A8SmallTokenSchedule, 128, Fp8A8DefaultSchedule>,
+    launch_fp8_a8<Geometry, kKind, Fp8A8SmallTokenSchedule, 128, Fp8A8GroupedSchedule, Fp8MmaMode::Fp8Block64>,
     kFp8AutoNeverA8};
 } // namespace qwengine::kernels::detail

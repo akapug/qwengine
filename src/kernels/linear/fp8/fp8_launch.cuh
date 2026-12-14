@@ -194,6 +194,9 @@ void launch_fp8_a8(const Fp8Call& call) {
     } else if constexpr (Mode == Fp8MmaMode::Int8Block64) {
         launch_int8_a8_quantize_block64(call.x, call.tokens, Geometry::kInputRows, call.a8,
                                         call.stream);
+    } else if constexpr (Mode == Fp8MmaMode::Fp8Block64) {
+        launch_fp8_a8_quantize_block64(call.x, call.tokens, Geometry::kInputRows, call.a8,
+                                       call.stream);
     } else {
         launch_fp8_a8_quantize(call.x, call.tokens, Geometry::kInputRows, call.a8, call.stream);
     }

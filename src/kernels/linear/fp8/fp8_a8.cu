@@ -130,6 +130,51 @@ __global__ __launch_bounds__(kInt8QuantThreads) void int8_a8_quantize_block64_ke
         scales[static_cast<std::int64_t>(kb) * tokens + tok] = scale;
     }
 }
+
+template <int BlockSize>
+__global__ __launch_bounds__(256) void fp8_a8_quantize_block_kernel(
+    const __nv_bfloat16* __restrict__ input, std::uint8_t* __restrict__ codes,
+    float* __restrict__ scales, std::int32_t tokens, std::int32_t k_blocks) {
+    static_assert(BlockSize == 64 || BlockSize == 128);
+    constexpr int kLanesPerBlock = BlockSize / 8;  // 8 lanes for 64, 16 lanes for 128
+    constexpr int kBlocksPerCta  = 256 / kLanesPerBlock;
+    const std::int64_t blk_id =
+        static_cast<std::int64_t>(blockIdx.x) * kBlocksPerCta + (threadIdx.x / kLanesPerBlock);
+    const std::int64_t total = static_cast<std::int64_t>(tokens) * k_blocks;
+    if (blk_id >= total) return;
+
+    const int blane         = static_cast<int>(threadIdx.x) & (kLanesPerBlock - 1);
+    const std::int32_t tok  = static_cast<std::int32_t>(blk_id / k_blocks);
+    const std::int32_t kb   = static_cast<std::int32_t>(blk_id - static_cast<std::int64_t>(tok) * k_blocks);
+    const std::int64_t base = (static_cast<std::int64_t>(tok) * k_blocks + kb) * BlockSize + blane * 8;
+
+    const uint4 raw = load_vec<uint4>(input + base);
+    const float2 v0 = bf16x2_bits_to_float2(raw.x);
+    const float2 v1 = bf16x2_bits_to_float2(raw.y);
+    const float2 v2 = bf16x2_bits_to_float2(raw.z);
+    const float2 v3 = bf16x2_bits_to_float2(raw.w);
+    float maximum = fmaxf(fmaxf(fmaxf(fabsf(v0.x), fabsf(v0.y)), fmaxf(fabsf(v1.x), fabsf(v1.y))),
+                          fmaxf(fmaxf(fabsf(v2.x), fabsf(v2.y)), fmaxf(fabsf(v3.x), fabsf(v3.y))));
+    const unsigned bmask =
+        ((1u << kLanesPerBlock) - 1u) << (static_cast<unsigned>(threadIdx.x) &
+                                          static_cast<unsigned>(32 - kLanesPerBlock));
+#pragma unroll
+    for (int off = kLanesPerBlock / 2; off >= 1; off >>= 1) {
+        maximum = fmaxf(maximum, __shfl_xor_sync(bmask, maximum, off, kLanesPerBlock));
+    }
+    const float scale = fp8_a8_token_scale(maximum);
+    const float inv   = fp8_a8_inverse_scale(scale);
+    const std::uint32_t p0 =
+        static_cast<std::uint32_t>(fp8_a8_encode_pair(v0, inv)) |
+        (static_cast<std::uint32_t>(fp8_a8_encode_pair(v1, inv)) << 16);
+    const std::uint32_t p1 =
+        static_cast<std::uint32_t>(fp8_a8_encode_pair(v2, inv)) |
+        (static_cast<std::uint32_t>(fp8_a8_encode_pair(v3, inv)) << 16);
+    store_vec(codes + base, make_uint2(p0, p1));
+    if (blane == 0) {
+        scales[static_cast<std::int64_t>(kb) * tokens + tok] = scale;
+    }
+}
 }  // namespace
 
 std::size_t fp8_a8_workspace_bytes(std::int32_t tokens, std::int32_t input_rows) {
@@ -176,6 +221,21 @@ void launch_fp8_a8_quantize(const __nv_bfloat16* x, std::int32_t tokens, std::in
     case 10240: return launch_exact<10240, 256>(x, tokens, workspace, stream);
     default: throw std::invalid_argument("fp8 A8 quantize: unsupported K");
     }
+}
+
+void launch_fp8_a8_quantize_block64(const __nv_bfloat16* x, std::int32_t tokens,
+                                    std::int32_t input_rows, Fp8A8Workspace workspace,
+                                    cudaStream_t stream) {
+    if ((input_rows % 64) != 0) {
+        throw std::invalid_argument("fp8 A8 block64 quantize: K must be divisible by 64");
+    }
+    const std::int32_t k_blocks = input_rows / 64;
+    const std::int64_t total    = static_cast<std::int64_t>(tokens) * k_blocks;
+    constexpr int kBlocksPerCta = 32;
+    const unsigned grid         = static_cast<unsigned>((total + kBlocksPerCta - 1) / kBlocksPerCta);
+    fp8_a8_quantize_block_kernel<64><<<grid, 256, 0, stream>>>(
+        x, workspace.codes, workspace.scales, tokens, k_blocks);
+    CUDA_CHECK(cudaGetLastError());
 }
 
 void launch_int8_a8_quantize_block64(const __nv_bfloat16* x, std::int32_t tokens,

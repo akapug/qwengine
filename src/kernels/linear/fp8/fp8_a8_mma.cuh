@@ -115,9 +115,18 @@ fp8_mma_tile_coordinates(std::int32_t linear, std::int32_t row_tiles, std::int32
 
 enum class Fp8MmaMode : std::uint8_t {
     Fp8,
+    Fp8Block64,
     Int8Block64,
     Int8Token,
 };
+
+constexpr bool is_fp8_mma_mode(Fp8MmaMode m) noexcept {
+    return m == Fp8MmaMode::Fp8 || m == Fp8MmaMode::Fp8Block64;
+}
+
+constexpr bool is_block_scaled_mma_mode(Fp8MmaMode m) noexcept {
+    return m == Fp8MmaMode::Int8Block64 || m == Fp8MmaMode::Fp8Block64;
+}
 
 template <class Geometry, class Schedule, bool FullTokens, class Output,
           class RowPolicy = Fp8MmaIdentityRows, bool PairRows = false,
@@ -127,7 +136,7 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
     const std::uint8_t* __restrict__ weight_codes, const __nv_bfloat16* __restrict__ weight_scales,
     std::int32_t tokens, Output output, RowPolicy row_policy = {}) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 890
-    if constexpr (Mode == Fp8MmaMode::Fp8) {
+    if constexpr (is_fp8_mma_mode(Mode)) {
         static_cast<void>(activation_codes);
         static_cast<void>(activation_scales);
         static_cast<void>(weight_codes);
@@ -359,6 +368,73 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
                     }
                 }
             }
+        } else if constexpr (Mode == Fp8MmaMode::Fp8Block64) {
+            constexpr int kBlockSize = 64;
+            static_assert((Schedule::kBlockK % kBlockSize) == 0);
+            constexpr int kSubBlocks   = Schedule::kBlockK / kBlockSize;
+            constexpr int kStepsPerSub = kBlockSize / 32;
+            const int acc_lane_row     = lane >> 2;
+            unsigned a_fragments[2][Schedule::kMmaTokens][4];
+            unsigned b_fragments[2][Schedule::kMmaRows][2];
+            load_fragments(0, a_fragments[0], b_fragments[0]);
+#pragma unroll
+            for (int sb = 0; sb < kSubBlocks; ++sb) {
+                const std::int64_t sb_off =
+                    static_cast<std::int64_t>(k_tile * kSubBlocks + sb) * tokens;
+                float sc0[Schedule::kMmaTokens];
+                float sc1[Schedule::kMmaTokens];
+#pragma unroll
+                for (int mma_token = 0; mma_token < Schedule::kMmaTokens; ++mma_token) {
+                    const int tok0 = token_begin + warp_token * Schedule::kWarpTokens +
+                                     mma_token * 16 + acc_lane_row;
+                    const int tok1 = tok0 + 8;
+                    sc0[mma_token] = (FullTokens || tok0 < tokens)
+                                         ? activation_scales[sb_off + tok0]
+                                         : 0.0F;
+                    sc1[mma_token] = (FullTokens || tok1 < tokens)
+                                         ? activation_scales[sb_off + tok1]
+                                         : 0.0F;
+                }
+                float sub[Schedule::kMmaTokens][Schedule::kMmaRows][4] = {};
+#pragma unroll
+                for (int ks = 0; ks < kStepsPerSub; ++ks) {
+                    const int k_step = sb * kStepsPerSub + ks;
+                    const int slot   = k_step & 1;
+                    if (k_step + 1 < Schedule::kMmaK) {
+                        load_fragments(k_step + 1, a_fragments[slot ^ 1], b_fragments[slot ^ 1]);
+                    }
+#pragma unroll
+                    for (int mma_token = 0; mma_token < Schedule::kMmaTokens; ++mma_token) {
+#pragma unroll
+                        for (int mma_row = 0; mma_row < Schedule::kMmaRows; ++mma_row) {
+                            mma_fp8_e4m3(sub[mma_token][mma_row][0], sub[mma_token][mma_row][1],
+                                         sub[mma_token][mma_row][2], sub[mma_token][mma_row][3],
+                                         a_fragments[slot][mma_token][0],
+                                         a_fragments[slot][mma_token][1],
+                                         a_fragments[slot][mma_token][2],
+                                         a_fragments[slot][mma_token][3],
+                                         b_fragments[slot][mma_row][0],
+                                         b_fragments[slot][mma_row][1]);
+                        }
+                    }
+                }
+#pragma unroll
+                for (int mma_token = 0; mma_token < Schedule::kMmaTokens; ++mma_token) {
+                    const float s0 = sc0[mma_token];
+                    const float s1 = sc1[mma_token];
+#pragma unroll
+                    for (int mma_row = 0; mma_row < Schedule::kMmaRows; ++mma_row) {
+                        accumulators[mma_token][mma_row][0] =
+                            fmaf(sub[mma_token][mma_row][0], s0, accumulators[mma_token][mma_row][0]);
+                        accumulators[mma_token][mma_row][1] =
+                            fmaf(sub[mma_token][mma_row][1], s0, accumulators[mma_token][mma_row][1]);
+                        accumulators[mma_token][mma_row][2] =
+                            fmaf(sub[mma_token][mma_row][2], s1, accumulators[mma_token][mma_row][2]);
+                        accumulators[mma_token][mma_row][3] =
+                            fmaf(sub[mma_token][mma_row][3], s1, accumulators[mma_token][mma_row][3]);
+                    }
+                }
+            }
         } else if constexpr (Schedule::kFragmentPipeline == Fp8MmaFragmentPipeline::PingPong) {
             unsigned a_fragments[2][Schedule::kMmaTokens][4];
             unsigned b_fragments[2][Schedule::kMmaRows][2];
@@ -423,11 +499,11 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
             token_begin + warp_token * Schedule::kWarpTokens + mma_token * 16 + accumulator_token;
         const int token1 = token0 + 8;
         const float activation_scale0 =
-            (Mode == Fp8MmaMode::Int8Block64)
+            is_block_scaled_mma_mode(Mode)
                 ? 1.0F
                 : ((FullTokens || token0 < tokens) ? activation_scales[token0] : 0.0F);
         const float activation_scale1 =
-            (Mode == Fp8MmaMode::Int8Block64)
+            is_block_scaled_mma_mode(Mode)
                 ? 1.0F
                 : ((FullTokens || token1 < tokens) ? activation_scales[token1] : 0.0F);
         auto to_f32 = [](AccT v) -> float {

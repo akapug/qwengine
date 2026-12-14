@@ -32,7 +32,7 @@ using GemmSmall = Fp8A16GemmSchedule<32, 32, 128, 32, 8, 2, 4, Cache::cg, Cache:
 const Fp8ShapeEntry kFp8N256K8192{
     256, 8192, kKind,
     launch_fp8_a16_any<Geometry, kKind, launch_fp8_a16_chunks<16, select_a16<false>, Geometry>, GemmSmall, Gemm, 256>,
-    launch_fp8_a8<Geometry, kKind, Fp8A8SmallTokenSchedule, 1024, Fp8A8Rows64Schedule>,
+    launch_fp8_a8<Geometry, kKind, Fp8A8SmallTokenSchedule, 1024, Fp8A8Rows64GroupedSchedule, Fp8MmaMode::Fp8Block64>,
     kFp8AutoNeverA8,
     launch_fp8_a16_any<Geometry, kKind, launch_fp8_a16_chunks<16, select_a16<true>, Geometry>, GemmSmall, Gemm, 256, true>,
     launch_fp8_a8<Geometry, kKind, Fp8A8SmallTokenSchedule, 1024, Fp8A8Rows64GroupedSchedule, Fp8MmaMode::Int8Block64>,

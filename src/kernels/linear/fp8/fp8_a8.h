@@ -12,6 +12,7 @@
 namespace qwengine::kernels::detail {
 
 inline constexpr std::int32_t kInt8A8ScaleBlock = 64;
+inline constexpr std::int32_t kFp8A8ScaleBlock  = 64;
 
 struct Fp8A8Workspace {
     std::uint8_t* codes = nullptr;  // E4M3 [T][K]
@@ -29,6 +30,12 @@ Fp8A8Workspace fp8_a8_workspace(void* base, std::size_t bytes, std::int32_t toke
 // (RNE, saturating). K in {384, 640, 2560, 6144, 10240}.
 void launch_fp8_a8_quantize(const __nv_bfloat16* x, std::int32_t tokens, std::int32_t input_rows,
                             Fp8A8Workspace workspace, cudaStream_t stream);
+
+// Per-block-64 E4M3 quantization of x BF16 [T][K]: for each 64-element K block,
+// scale = max|x| / 448, codes = e4m3(x / scale), scales [K/64][T].
+void launch_fp8_a8_quantize_block64(const __nv_bfloat16* x, std::int32_t tokens,
+                                    std::int32_t input_rows, Fp8A8Workspace workspace,
+                                    cudaStream_t stream);
 
 // Per-block-64 symmetric INT8 quantization of x BF16 [T][K]: for each 64-element K block,
 // scale = max|x| / 127, codes = s8(round(x / scale)) in [-127, 127], scales [K/64][T].

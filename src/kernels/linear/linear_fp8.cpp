@@ -192,10 +192,16 @@ void linear_fp8(const __nv_bfloat16* x, std::int32_t tokens, const Fp8RowWeight&
     }
 
     const bool hw_a8 = fp8_a8_available();
+    static const std::int32_t fp8_min_override = [] {
+        const char* v = std::getenv("QWENGINE_FP8_A8_MIN_T");
+        return v ? std::atoi(v) : -1;
+    }();
+    const std::int32_t eff_fp8_min =
+        fp8_min_override > 0 ? fp8_min_override : shape.a8_min_tokens;
     bool use_a8 = false;
     switch (path) {
     case Fp8LinearPath::Auto:
-        use_a8 = hw_a8 && shape.a8 != nullptr && tokens >= shape.a8_min_tokens;
+        use_a8 = hw_a8 && shape.a8 != nullptr && tokens >= eff_fp8_min;
         break;
     case Fp8LinearPath::A16: use_a8 = false; break;
     case Fp8LinearPath::A8:

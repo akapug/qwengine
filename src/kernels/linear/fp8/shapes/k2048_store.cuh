@@ -69,7 +69,7 @@ void launch_a16_int8_h64(const Fp8Call& call) {
     launch_a16_tile<N, false, true, true>(call);
 }
 
-template <int N, int SmallLimit, Fp8MmaMode Mode = Fp8MmaMode::Fp8>
+template <int N, int SmallLimit, Fp8MmaMode Mode = Fp8MmaMode::Fp8Block64>
 void launch_a8(const Fp8Call& call) {
     using Large = std::conditional_t<Mode != Fp8MmaMode::Fp8, Fp8A8GroupedSchedule, Fp8A8DefaultSchedule>;
     launch_fp8_a8<Fp8Geometry<N, 2048>, kKind, Fp8A8SmallTokenSchedule, SmallLimit, Large, Mode>(

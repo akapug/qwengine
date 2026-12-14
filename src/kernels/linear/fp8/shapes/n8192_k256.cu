@@ -43,7 +43,7 @@ Fp8LaunchFn select_a16(std::int32_t tokens) {
 const Fp8ShapeEntry kFp8N8192K256{
     8192, 256, kKind,
     launch_fp8_a16_any<Geometry, kKind, launch_fp8_a16_chunks<16, select_a16<false>, Geometry>>,
-    launch_fp8_a8<Geometry, kKind, Fp8A8SmallTokenK128Schedule, 64, Fp8A8DefaultSchedule>,
+    launch_fp8_a8<Geometry, kKind, Fp8A8SmallTokenK128Schedule, 64, Fp8A8GroupedSchedule, Fp8MmaMode::Fp8Block64>,
     kFp8AutoNeverA8,
     launch_fp8_a16_any<Geometry, kKind, launch_fp8_a16_chunks<16, select_a16<true>, Geometry>,
                        Fp8A16GemmTile64, Fp8A16GemmTile128, Fp8A16GemmTile64::kBlockTokens, true>,
