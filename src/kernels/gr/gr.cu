@@ -241,9 +241,12 @@ gr_norm_down_kernel(const float* __restrict__ x, int tokens, const float* __rest
     const int lane   = static_cast<int>(threadIdx.x) & 31;
     const int d0     = warp * kFuseSlice + lane * kFuseValues;  // offset inside stream s
     const int k0     = s * kHidden + d0;                         // offset inside a 10240 row
-    const bool owner = group == 0;  // cluster 0 also writes Xn and reduces inj
-    constexpr int kRowsAll = FuseRows + 4;
+    const bool has_inject    = Inject && (group < 4);  // clusters 0..3 each handle 1 inject row
+    constexpr int kRowsAll   = FuseRows + (Inject ? 1 : 0);
     constexpr int kScratchTokens = Exact ? Chunk : kFuseMaxTokens;
+    auto writes_xn_token = [&](int t) -> bool {
+        return Inject ? (group == 4 + (t & 3)) : (group == (t & 3));
+    };
 
     __shared__ float s_ss[kFuseWarps][kScratchTokens];
     __shared__ float s_part[kFuseWarps][kRowsAll][Chunk];
@@ -254,22 +257,23 @@ gr_norm_down_kernel(const float* __restrict__ x, int tokens, const float* __rest
     asm volatile("barrier.cluster.arrive.relaxed.aligned;\n" ::: "memory");
 
     // Weights first: they do not depend on X (and are requested before pdl_wait()), as are the
-    // inject rows (cluster 0) and the row scales of the epilogue (rank 0, thread i < FuseRows *
-    // tokens finishes row i / tokens).
+    // single inject row on clusters 0..3 and the row scales of the epilogue (rank 0, thread i <
+    // FuseRows * tokens finishes row i / tokens).
     uint2 wq[FuseRows];
 #pragma unroll
     for (int j = 0; j < FuseRows; ++j)
         wq[j] = load_codes_cg(codes + static_cast<std::int64_t>(group * FuseRows + j) * kWidth + k0);
     float h[kFuseValues];
     load_f32x8(hc_norm + k0, h);
-    uint4 iw[4] = {};
-    if (Inject && owner) {
-#pragma unroll
-        for (int q = 0; q < 4; ++q) iw[q] = load_vec<uint4>(inject + static_cast<std::int64_t>(q) * kWidth + k0);
+    uint4 iw = {};
+    if (has_inject) {
+        iw = load_vec<uint4>(inject + static_cast<std::int64_t>(group) * kWidth + k0);
     }
     static_assert(FuseRows * kFuseMaxTokens <= kFuseThreads, "one epilogue item per thread");
-    const float row_scale = __bfloat162float(
-        scales[group * FuseRows + min(static_cast<int>(threadIdx.x) / tokens, FuseRows - 1)]);
+    const float row_scale =
+        (s == 0) ? __bfloat162float(
+                       scales[group * FuseRows + min(static_cast<int>(threadIdx.x) / tokens, FuseRows - 1)])
+                 : 0.f;
     pdl_wait();
     // Trigger gr_up right after our predecessor finishes so gr_up prefetches over Pass 1+2 without
     // 3-way co-scheduling against moe_down / outproj.
@@ -351,7 +355,7 @@ gr_norm_down_kernel(const float* __restrict__ x, int tokens, const float* __rest
                 packed[i / 2] = pack_bf16x2(xv[u][i] * rs * h[i], xv[u][i + 1] * rs * h[i + 1]);
             }
             xb[u] = make_uint4(packed[0], packed[1], packed[2], packed[3]);
-            if (owner) store_vec(xn + static_cast<std::int64_t>(u) * kWidth + k0, xb[u]);
+            if (writes_xn_token(u)) store_vec(xn + static_cast<std::int64_t>(u) * kWidth + k0, xb[u]);
         }
 #pragma unroll
         for (int u = 4; u < Chunk; ++u) {
@@ -367,7 +371,7 @@ gr_norm_down_kernel(const float* __restrict__ x, int tokens, const float* __rest
                 packed[i / 2] = pack_bf16x2(v[i] * rs * h[i], v[i + 1] * rs * h[i + 1]);
             }
             xb[u] = make_uint4(packed[0], packed[1], packed[2], packed[3]);
-            if (owner) store_vec(xn + static_cast<std::int64_t>(u) * kWidth + k0, xb[u]);
+            if (writes_xn_token(u)) store_vec(xn + static_cast<std::int64_t>(u) * kWidth + k0, xb[u]);
         }
 #pragma unroll
         for (int j = 0; j < FuseRows; ++j) {
@@ -383,30 +387,26 @@ gr_norm_down_kernel(const float* __restrict__ x, int tokens, const float* __rest
             if ((lane & 7) == 0 && (4 + (lane >> 3)) < Chunk)
                 s_part[warp][j][4 + (lane >> 3)] = s8;
         }
-        if (Inject && owner) {
+        if (has_inject) {
+            const std::uint32_t words[4] = {iw.x, iw.y, iw.z, iw.w};
+            float w[kFuseValues];
 #pragma unroll
-            for (int q = 0; q < 4; ++q) {
-                const uint4 iwq              = iw[q];
-                const std::uint32_t words[4] = {iwq.x, iwq.y, iwq.z, iwq.w};
-                float w[kFuseValues];
-#pragma unroll
-                for (int i = 0; i < 4; ++i) {
-                    const float2 f = bf16x2_bits_to_float2(words[i]);
-                    w[2 * i] = f.x, w[2 * i + 1] = f.y;
-                }
-                float a[Chunk];
-#pragma unroll
-                for (int u = 0; u < Chunk; ++u) a[u] = dot8(w, xb[u]);
-                const float s4 = warp_sum4(a[0], a[1], a[2], a[3], lane);
-                if ((lane & 7) == 0) s_part[warp][FuseRows + q][lane >> 3] = s4;
-                const float s8 = warp_sum4(a[4], a[5], Chunk >= 7 ? a[6] : 0.f,
-                                           Chunk >= 8 ? a[7] : 0.f, lane);
-                if ((lane & 7) == 0 && (4 + (lane >> 3)) < Chunk)
-                    s_part[warp][FuseRows + q][4 + (lane >> 3)] = s8;
+            for (int i = 0; i < 4; ++i) {
+                const float2 f = bf16x2_bits_to_float2(words[i]);
+                w[2 * i] = f.x, w[2 * i + 1] = f.y;
             }
+            float a[Chunk];
+#pragma unroll
+            for (int u = 0; u < Chunk; ++u) a[u] = dot8(w, xb[u]);
+            const float s4 = warp_sum4(a[0], a[1], a[2], a[3], lane);
+            if ((lane & 7) == 0) s_part[warp][FuseRows][lane >> 3] = s4;
+            const float s8 = warp_sum4(a[4], a[5], Chunk >= 7 ? a[6] : 0.f,
+                                       Chunk >= 8 ? a[7] : 0.f, lane);
+            if ((lane & 7) == 0 && (4 + (lane >> 3)) < Chunk)
+                s_part[warp][FuseRows][4 + (lane >> 3)] = s8;
         }
         __syncthreads();
-        const int rows_here = (Inject && owner) ? kRowsAll : FuseRows;
+        const int rows_here = has_inject ? kRowsAll : FuseRows;
         asm volatile("barrier.cluster.wait.aligned;\n" ::: "memory");
         if (static_cast<int>(threadIdx.x) < rows_here * Chunk) {
             const int j = static_cast<int>(threadIdx.x) / Chunk;
@@ -434,7 +434,7 @@ gr_norm_down_kernel(const float* __restrict__ x, int tokens, const float* __rest
                 xv[u][i]               = f.x;
                 xv[u][i + 1]           = f.y;
             }
-            if (owner) {
+            if (writes_xn_token(u)) {
                 store_vec(xn + static_cast<std::int64_t>(u) * kWidth + k0,
                           make_uint4(packed[0], packed[1], packed[2], packed[3]));
             }
@@ -459,6 +459,9 @@ gr_norm_down_kernel(const float* __restrict__ x, int tokens, const float* __rest
                     if ((lane & 7) == 0 && (4 + (lane >> 3)) < Chunk)
                         s_part[warp][j][4 + (lane >> 3)] = s8;
                 }
+            } else if constexpr (Chunk == 2) {
+                const float s2 = warp_sum2(a[0], a[1], lane);
+                if ((lane & 15) == 0) s_part[warp][j][lane >> 4] = s2;
             } else {
 #pragma unroll
                 for (int u = 0; u < Chunk; ++u) a[u] = warp_sum(a[u]);
@@ -468,45 +471,44 @@ gr_norm_down_kernel(const float* __restrict__ x, int tokens, const float* __rest
                 }
             }
         }
-        if (Inject && owner) {
+        if (has_inject) {
+            const std::uint32_t words[4] = {iw.x, iw.y, iw.z, iw.w};
+            float w[kFuseValues];
 #pragma unroll
-            for (int q = 0; q < 4; ++q) {
-                const uint4 iwq              = iw[q];
-                const std::uint32_t words[4] = {iwq.x, iwq.y, iwq.z, iwq.w};
-                float w[kFuseValues];
+            for (int i = 0; i < 4; ++i) {
+                const float2 f = bf16x2_bits_to_float2(words[i]);
+                w[2 * i] = f.x, w[2 * i + 1] = f.y;
+            }
+            float a[Chunk];
 #pragma unroll
-                for (int i = 0; i < 4; ++i) {
-                    const float2 f = bf16x2_bits_to_float2(words[i]);
-                    w[2 * i] = f.x, w[2 * i + 1] = f.y;
+            for (int u = 0; u < Chunk; ++u) a[u] = dot8_f32(w, xv[u]);
+            if constexpr (Chunk >= 3 && Chunk <= 8) {
+                const float s4 = warp_sum4(a[0], a[1], a[2], Chunk >= 4 ? a[3] : 0.f, lane);
+                if ((lane & 7) == 0 && (lane >> 3) < (Chunk < 4 ? Chunk : 4))
+                    s_part[warp][FuseRows][lane >> 3] = s4;
+                if constexpr (Chunk == 5) {
+                    const float s5 = warp_sum(a[4]);
+                    if (lane == 0) s_part[warp][FuseRows][4] = s5;
+                } else if constexpr (Chunk >= 6) {
+                    const float s8 = warp_sum4(a[4], a[5], Chunk >= 7 ? a[6] : 0.f,
+                                               Chunk >= 8 ? a[7] : 0.f, lane);
+                    if ((lane & 7) == 0 && (4 + (lane >> 3)) < Chunk)
+                        s_part[warp][FuseRows][4 + (lane >> 3)] = s8;
                 }
-                float a[Chunk];
+            } else if constexpr (Chunk == 2) {
+                const float s2 = warp_sum2(a[0], a[1], lane);
+                if ((lane & 15) == 0) s_part[warp][FuseRows][lane >> 4] = s2;
+            } else {
 #pragma unroll
-                for (int u = 0; u < Chunk; ++u) a[u] = dot8_f32(w, xv[u]);
-                if constexpr (Chunk >= 3 && Chunk <= 8) {
-                    const float s4 = warp_sum4(a[0], a[1], a[2], Chunk >= 4 ? a[3] : 0.f, lane);
-                    if ((lane & 7) == 0 && (lane >> 3) < (Chunk < 4 ? Chunk : 4))
-                        s_part[warp][FuseRows + q][lane >> 3] = s4;
-                    if constexpr (Chunk == 5) {
-                        const float s5 = warp_sum(a[4]);
-                        if (lane == 0) s_part[warp][FuseRows + q][4] = s5;
-                    } else if constexpr (Chunk >= 6) {
-                        const float s8 = warp_sum4(a[4], a[5], Chunk >= 7 ? a[6] : 0.f,
-                                                   Chunk >= 8 ? a[7] : 0.f, lane);
-                        if ((lane & 7) == 0 && (4 + (lane >> 3)) < Chunk)
-                            s_part[warp][FuseRows + q][4 + (lane >> 3)] = s8;
-                    }
-                } else {
+                for (int u = 0; u < Chunk; ++u) a[u] = warp_sum(a[u]);
+                if (lane == 0) {
 #pragma unroll
-                    for (int u = 0; u < Chunk; ++u) a[u] = warp_sum(a[u]);
-                    if (lane == 0) {
-#pragma unroll
-                        for (int u = 0; u < Chunk; ++u) s_part[warp][FuseRows + q][u] = a[u];
-                    }
+                    for (int u = 0; u < Chunk; ++u) s_part[warp][FuseRows][u] = a[u];
                 }
             }
         }
         __syncthreads();
-        const int rows_here = (Inject && owner) ? kRowsAll : FuseRows;
+        const int rows_here = has_inject ? kRowsAll : FuseRows;
         asm volatile("barrier.cluster.wait.aligned;\n" ::: "memory");
         if (static_cast<int>(threadIdx.x) < rows_here * Chunk) {
             const int j = static_cast<int>(threadIdx.x) / Chunk;
@@ -543,7 +545,7 @@ gr_norm_down_kernel(const float* __restrict__ x, int tokens, const float* __rest
                     packed[i / 2] = pack_bf16x2(v[i] * rs * h[i], v[i + 1] * rs * h[i + 1]);
                 }
                 xb[u] = make_uint4(packed[0], packed[1], packed[2], packed[3]);
-                if (owner) store_vec(xn + static_cast<std::int64_t>(t) * kWidth + k0, xb[u]);
+                if (writes_xn_token(t)) store_vec(xn + static_cast<std::int64_t>(t) * kWidth + k0, xb[u]);
             }
 #pragma unroll
             for (int j = 0; j < FuseRows; ++j) {
@@ -555,26 +557,22 @@ gr_norm_down_kernel(const float* __restrict__ x, int tokens, const float* __rest
                 const float s4 = warp_sum4(a[0], a[1], a[2], a[3], lane);
                 if ((lane & 7) == 0) s_part[warp][j][lane >> 3] = s4;
             }
-            if (Inject && owner) {
+            if (has_inject) {
+                const std::uint32_t words[4] = {iw.x, iw.y, iw.z, iw.w};
+                float w[kFuseValues];
 #pragma unroll
-                for (int q = 0; q < 4; ++q) {
-                    const uint4 iwq              = iw[q];
-                    const std::uint32_t words[4] = {iwq.x, iwq.y, iwq.z, iwq.w};
-                    float w[kFuseValues];
-#pragma unroll
-                    for (int i = 0; i < 4; ++i) {
-                        const float2 f = bf16x2_bits_to_float2(words[i]);
-                        w[2 * i] = f.x, w[2 * i + 1] = f.y;
-                    }
-                    float a[Chunk];
-#pragma unroll
-                    for (int u = 0; u < Chunk; ++u) a[u] = dot8(w, xb[u]);
-                    const float s4 = warp_sum4(a[0], a[1], a[2], a[3], lane);
-                    if ((lane & 7) == 0) s_part[warp][FuseRows + q][lane >> 3] = s4;
+                for (int i = 0; i < 4; ++i) {
+                    const float2 f = bf16x2_bits_to_float2(words[i]);
+                    w[2 * i] = f.x, w[2 * i + 1] = f.y;
                 }
+                float a[Chunk];
+#pragma unroll
+                for (int u = 0; u < Chunk; ++u) a[u] = dot8(w, xb[u]);
+                const float s4 = warp_sum4(a[0], a[1], a[2], a[3], lane);
+                if ((lane & 7) == 0) s_part[warp][FuseRows][lane >> 3] = s4;
             }
             __syncthreads();
-            const int rows_here = (Inject && owner) ? kRowsAll : FuseRows;
+            const int rows_here = has_inject ? kRowsAll : FuseRows;
             if (t0 == 0) asm volatile("barrier.cluster.wait.aligned;\n" ::: "memory");
             if (static_cast<int>(threadIdx.x) < rows_here * Chunk) {
                 const int j = static_cast<int>(threadIdx.x) / Chunk;
@@ -603,13 +601,12 @@ gr_norm_down_kernel(const float* __restrict__ x, int tokens, const float* __rest
         v *= row_scale;
         r[static_cast<std::int64_t>(t) * kRLd + row] = __float2bfloat16_rn(silu(v * 0.25f));
     }
-    if (Inject && owner) {
-        for (int i = static_cast<int>(threadIdx.x); i < 4 * tokens; i += kFuseThreads) {
-            const int q = i / tokens, t = i % tokens;
+    if (has_inject) {
+        for (int t = static_cast<int>(threadIdx.x); t < tokens; t += kFuseThreads) {
             float v = 0.f;
 #pragma unroll
-            for (int c = 0; c < 4; ++c) v += s_cta[c][FuseRows + q][t];
-            inj[static_cast<std::int64_t>(t) * kStreams + q] = 2.f * sigmoid(v * 0.25f);
+            for (int c = 0; c < 4; ++c) v += s_cta[c][FuseRows][t];
+            inj[static_cast<std::int64_t>(t) * kStreams + group] = 2.f * sigmoid(v * 0.25f);
         }
     }
 #endif
