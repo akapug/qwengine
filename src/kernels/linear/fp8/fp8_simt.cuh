@@ -196,7 +196,7 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
         const int value_begin = phase * kValuesPerPhase + lane * Schedule::kValuesPerLane;
         constexpr int kChainMask = Schedule::kAccumulatorChains - 1;
         if constexpr (H64 && Schedule::kActivationAccess == Fp8SimtActivationAccess::TokenPacked &&
-                      Schedule::kValuesPerLane >= 16 && kTile >= 8) {
+                      Schedule::kValuesPerLane >= 16 && kTile >= 5) {
             // Token-streamed in-register H64 for T>=8, VPL=16: rotate one token's 16 BF16
             // activations at a time (only 16 temp regs, zero w_rot spill) and round back to BF16
             // for bit-exact parity with launch_h64_bf16 + a16_int8 across all T=1..8.
@@ -235,7 +235,7 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
                 }
             }
         } else if constexpr (Schedule::kActivationAccess == Fp8SimtActivationAccess::TokenPacked &&
-                             Schedule::kValuesPerLane >= 16 && kTile >= 8) {
+                             Schedule::kValuesPerLane >= 16 && kTile >= 5) {
             // Stream activations in 8-element (uint4) chunks for wide token tiles (T >= 8),
             // cutting live activation registers from 64 to 32 with identical uint4 loads and
             // bit-exact FP32 FMA order.

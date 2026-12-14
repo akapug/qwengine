@@ -16,6 +16,10 @@ using C2             = Fp8SimtSchedule<2, 4, 16, 2, 1, Fp8SimtActivationAccess::
                                        Fp8CodeCache::Streaming, 1, Fp8SimtBlockOrder::RowsContiguous, 4, 2>;
 using C4             = Fp8SimtSchedule<2, 4, 16, 4, 1, Fp8SimtActivationAccess::TokenPacked,
                                        Fp8CodeCache::Streaming, 1, Fp8SimtBlockOrder::RowsContiguous, 4, 2>;
+using C5             = Fp8SimtSchedule<2, 4, 16, 5, 1, Fp8SimtActivationAccess::TokenPacked,
+                                       Fp8CodeCache::Streaming, 1, Fp8SimtBlockOrder::RowsContiguous, 3, 2>;
+using C6             = Fp8SimtSchedule<2, 4, 16, 6, 1, Fp8SimtActivationAccess::TokenPacked,
+                                       Fp8CodeCache::Streaming, 1, Fp8SimtBlockOrder::RowsContiguous, 3, 2>;
 using C8             = Fp8SimtSchedule<2, 4, 16, 8, 1, Fp8SimtActivationAccess::TokenPacked,
                                        Fp8CodeCache::Streaming, 1, Fp8SimtBlockOrder::RowsContiguous, 2, 2>;
 using Tile8          = Fp8A16KSplitSchedule<8, 8, 2, Fp8A16KSplitCache::Default,
@@ -29,6 +33,8 @@ void launch_a16_tile(const Fp8Call& call) {
     if (call.tokens == 1) return launch_fp8_gemv<Geometry, kKind, Gemv, Int8, H64>(call);
     if (call.tokens <= 2) return launch_fp8_simt<Geometry, kKind, 2, C2, false, Int8, H64>(call);
     if (call.tokens <= 4) return launch_fp8_simt<Geometry, kKind, 4, C4, false, Int8, H64>(call);
+    if (call.tokens == 5) return launch_fp8_simt<Geometry, kKind, 5, C5, true, Int8, H64>(call);
+    if (call.tokens == 6) return launch_fp8_simt<Geometry, kKind, 6, C6, true, Int8, H64>(call);
     if (call.tokens <= 8) {
         if constexpr (MmaTile8 && !H64) {
             return launch_fp8_ksplit<Geometry, kKind, 8, Tile8, Int8>(call);

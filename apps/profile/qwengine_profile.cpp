@@ -386,6 +386,7 @@ int main(int argc, char** argv) {
         opt.max_context = 16384;
         opt.prefill_chunk = 2048;
         int32_t ctx_pos = 256;
+        int32_t profile_T = 0;
         int iters = 10;
         for (int i = 1; i < argc; ++i) {
             std::string_view a = argv[i];
@@ -398,6 +399,7 @@ int main(int argc, char** argv) {
             else if ((a == "--loop-cd-omega" || a == "--loopcd-omega") && i + 1 < argc)
                 opt.loop_cd_omega = std::stof(argv[++i]);
             else if (a == "--pos" && i + 1 < argc) ctx_pos = std::stoi(argv[++i]);
+            else if (a == "--T" && i + 1 < argc) profile_T = std::stoi(argv[++i]);
             else if (a == "--kv" && i + 1 < argc) {
                 std::string_view v = argv[++i];
                 if (v == "k8v8") opt.kv = k::QsaKvFormat::K8V8;
@@ -468,8 +470,9 @@ int main(int argc, char** argv) {
         // 2. Stage-by-stage breakdown
         rt.reset_sequence();
         rt.prefill(prompt);
-        profile_step_breakdown(rt, rt.has_dflash() ? 8 : 1, iters);
-        if (!rt.has_dflash()) {
+        const int32_t target_T = profile_T > 0 ? profile_T : (rt.has_dflash() ? 8 : 1);
+        profile_step_breakdown(rt, target_T, iters);
+        if (profile_T == 0 && !rt.has_dflash()) {
             rt.reset_sequence();
             rt.prefill(prompt);
             profile_step_breakdown(rt, 4, iters);
