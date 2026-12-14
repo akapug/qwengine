@@ -522,27 +522,49 @@ __global__ void __launch_bounds__(kThreads, 1)
         __syncthreads();
 
         // (a) v_new = U - W S^T. Also write ekd-scaled Vn_dec so K streams unscaled in Phase (c).
+        // Prefetch U from L2 before the W S^T MMA loop and ping-pong ldmatrix across ks.
+        const float dl = ws.dlast[ch];
         {
+            const __nv_bfloat16* const u_base = ws.U + ch * (kBT * kD) + v0;
+            std::uint32_t u0_bits[2], u1_bits[2];
+#pragma unroll
+            for (int nt = 0; nt < 2; ++nt) {
+                const int vc = wvp * 16 + nt * 8 + 2 * mc;
+                u0_bits[nt]  = load_vec<std::uint32_t>(u_base + tr0 * kD + vc);
+                u1_bits[nt]  = load_vec<std::uint32_t>(u_base + tr1 * kD + vc);
+            }
             float acc[2][4] = {};
+            const int a_row = wt * 16 + (lane & 15);
+            const int a_col0 = (lane >> 4) * 8;
+            const int b_row = wvp * 16 + (lane & 7) + ((lane >> 4) << 3);
+            const int b_col0 = ((lane >> 3) & 1) * 8;
+            unsigned a[2][4], b[2][4];
+            ldmatrix_x4(a[0][0], a[0][1], a[0][2], a[0][3],
+                        smem_addr(buf0 + a_row * kPadD + a_col0));
+            ldmatrix_x4(b[0][0], b[0][1], b[0][2], b[0][3],
+                        smem_addr(S_bf16 + b_row * kPadD + b_col0));
 #pragma unroll
             for (int ks = 0; ks < kD / 16; ++ks) {
-                unsigned a0, a1, a2, a3, b0, b1, b2, b3;
-                ldmatrix_x4(a0, a1, a2, a3,
-                            smem_addr(buf0 + (wt * 16 + (lane & 15)) * kPadD + ks * 16 + (lane >> 4) * 8));
-                ldmatrix_x4(b0, b1, b2, b3,
-                            smem_addr(S_bf16 + (wvp * 16 + (lane & 7) + ((lane >> 4) << 3)) * kPadD +
-                                      ks * 16 + ((lane >> 3) & 1) * 8));
-                mma_bf16(acc[0][0], acc[0][1], acc[0][2], acc[0][3], a0, a1, a2, a3, b0, b1);
-                mma_bf16(acc[1][0], acc[1][1], acc[1][2], acc[1][3], a0, a1, a2, a3, b2, b3);
+                const int cur = ks & 1;
+                if (ks + 1 < kD / 16) {
+                    const int nxt = cur ^ 1;
+                    ldmatrix_x4(a[nxt][0], a[nxt][1], a[nxt][2], a[nxt][3],
+                                smem_addr(buf0 + a_row * kPadD + (ks + 1) * 16 + a_col0));
+                    ldmatrix_x4(b[nxt][0], b[nxt][1], b[nxt][2], b[nxt][3],
+                                smem_addr(S_bf16 + b_row * kPadD + (ks + 1) * 16 + b_col0));
+                }
+                mma_bf16(acc[0][0], acc[0][1], acc[0][2], acc[0][3],
+                         a[cur][0], a[cur][1], a[cur][2], a[cur][3], b[cur][0], b[cur][1]);
+                mma_bf16(acc[1][0], acc[1][1], acc[1][2], acc[1][3],
+                         a[cur][0], a[cur][1], a[cur][2], a[cur][3], b[cur][2], b[cur][3]);
             }
-            const __nv_bfloat16* const u_base = ws.U + ch * (kBT * kD) + v0;
             const float kd0 = ekd[tr0];
             const float kd1 = ekd[tr1];
 #pragma unroll
             for (int nt = 0; nt < 2; ++nt) {
                 const int vc    = wvp * 16 + nt * 8 + 2 * mc;
-                const float2 u0 = unpack_bf2(load_vec<std::uint32_t>(u_base + tr0 * kD + vc));
-                const float2 u1 = unpack_bf2(load_vec<std::uint32_t>(u_base + tr1 * kD + vc));
+                const float2 u0 = unpack_bf2(u0_bits[nt]);
+                const float2 u1 = unpack_bf2(u1_bits[nt]);
                 const float vn00 = u0.x - acc[nt][0];
                 const float vn01 = u0.y - acc[nt][1];
                 const float vn10 = u1.x - acc[nt][2];
@@ -553,28 +575,41 @@ __global__ void __launch_bounds__(kThreads, 1)
                 store_vec(Vn_dec + tr1 * kPadV + vc, pack_bf2(vn10 * kd1, vn11 * kd1));
             }
         }
-        __syncthreads();  // Done reading buf0 (W); Vn/Vn_dec visible.
+        // Wait for Q (buf1) and Aqk (A_bf16) committed before Phase (a), then a single barrier
+        // publishes Vn/Vn_dec + Q/Aqk and confirms buf0 (W) is free before prefetching K -> buf0.
+        cp_wait<0>();
+        __syncthreads();
 
         // Prefetch K[chunk] -> buf0 while running Phase (b).
         cp_tile_64x128(buf0, ws.kn + cqh * (kBT * kD), tid);
         cp_commit();
 
-        cp_wait<1>();
-        __syncthreads();
-
         // (b) o_t = scale * (e^{G_t} * (q_t S^T) + sum_{s<=t} Aqk[t][s] v_new_s).
         {
             float o[2][4] = {};
+            const int a_row  = wt * 16 + (lane & 15);
+            const int a_col0 = (lane >> 4) * 8;
+            const int b_row  = wvp * 16 + (lane & 7) + ((lane >> 4) << 3);
+            const int b_col0 = ((lane >> 3) & 1) * 8;
+            unsigned a[2][4], b[2][4];
+            ldmatrix_x4(a[0][0], a[0][1], a[0][2], a[0][3],
+                        smem_addr(buf1 + a_row * kPadD + a_col0));
+            ldmatrix_x4(b[0][0], b[0][1], b[0][2], b[0][3],
+                        smem_addr(S_bf16 + b_row * kPadD + b_col0));
 #pragma unroll
             for (int ks = 0; ks < kD / 16; ++ks) {
-                unsigned a0, a1, a2, a3, b0, b1, b2, b3;
-                ldmatrix_x4(a0, a1, a2, a3,
-                            smem_addr(buf1 + (wt * 16 + (lane & 15)) * kPadD + ks * 16 + (lane >> 4) * 8));
-                ldmatrix_x4(b0, b1, b2, b3,
-                            smem_addr(S_bf16 + (wvp * 16 + (lane & 7) + ((lane >> 4) << 3)) * kPadD +
-                                      ks * 16 + ((lane >> 3) & 1) * 8));
-                mma_bf16(o[0][0], o[0][1], o[0][2], o[0][3], a0, a1, a2, a3, b0, b1);
-                mma_bf16(o[1][0], o[1][1], o[1][2], o[1][3], a0, a1, a2, a3, b2, b3);
+                const int cur = ks & 1;
+                if (ks + 1 < kD / 16) {
+                    const int nxt = cur ^ 1;
+                    ldmatrix_x4(a[nxt][0], a[nxt][1], a[nxt][2], a[nxt][3],
+                                smem_addr(buf1 + a_row * kPadD + (ks + 1) * 16 + a_col0));
+                    ldmatrix_x4(b[nxt][0], b[nxt][1], b[nxt][2], b[nxt][3],
+                                smem_addr(S_bf16 + b_row * kPadD + (ks + 1) * 16 + b_col0));
+                }
+                mma_bf16(o[0][0], o[0][1], o[0][2], o[0][3],
+                         a[cur][0], a[cur][1], a[cur][2], a[cur][3], b[cur][0], b[cur][1]);
+                mma_bf16(o[1][0], o[1][1], o[1][2], o[1][3],
+                         a[cur][0], a[cur][1], a[cur][2], a[cur][3], b[cur][2], b[cur][3]);
             }
             const float eg0 = eg[tr0];
             const float eg1 = eg[tr1];
@@ -589,10 +624,10 @@ __global__ void __launch_bounds__(kThreads, 1)
             for (int ks = 0; ks <= wt; ++ks) {
                 unsigned a0, a1, a2, a3, b0, b1, b2, b3;
                 ldmatrix_x4(a0, a1, a2, a3,
-                            smem_addr(A_bf16 + (wt * 16 + (lane & 15)) * kPadA + ks * 16 + (lane >> 4) * 8));
+                            smem_addr(A_bf16 + a_row * kPadA + ks * 16 + a_col0));
                 ldmatrix_x4_t(b0, b1, b2, b3,
                               smem_addr(Vn + (ks * 16 + (lane & 7) + (((lane >> 3) & 1) << 3)) * kPadV +
-                                        wvp * 16 + (lane >> 4) * 8));
+                                        wvp * 16 + a_col0));
                 mma_bf16(o[0][0], o[0][1], o[0][2], o[0][3], a0, a1, a2, a3, b0, b1);
                 mma_bf16(o[1][0], o[1][1], o[1][2], o[1][3], a0, a1, a2, a3, b2, b3);
             }
@@ -607,7 +642,6 @@ __global__ void __launch_bounds__(kThreads, 1)
             }
         }
 
-        const float dl = ws.dlast[ch];
 #pragma unroll
         for (int nt = 0; nt < 4; ++nt) {
             s_reg[nt][0] *= dl;
@@ -619,23 +653,29 @@ __global__ void __launch_bounds__(kThreads, 1)
         cp_wait<0>();
         __syncthreads();  // K[chunk] ready in buf0.
 
-        // (c) S = S e^{G_63} + Vn_dec^T K in FP32 registers.
+        // (c) S = S e^{G_63} + Vn_dec^T K in FP32 registers (ping-pong b across np).
+        {
+            const int vn_r0 = (lane & 7) + ((lane >> 4) << 3);
+            const int vn_c  = wv * 16 + ((lane >> 3) & 1) * 8;
+            const int k_r0  = (lane & 7) + (((lane >> 3) & 1) << 3);
+            const int k_c0  = wk * 32 + (lane >> 4) * 8;
 #pragma unroll
-        for (int ks = 0; ks < kBT / 16; ++ks) {
-            unsigned a0, a1, a2, a3;
-            ldmatrix_x4_t(a0, a1, a2, a3,
-                          smem_addr(Vn_dec + (ks * 16 + (lane & 7) + ((lane >> 4) << 3)) * kPadV +
-                                    wv * 16 + ((lane >> 3) & 1) * 8));
-#pragma unroll
-            for (int np = 0; np < 2; ++np) {
-                unsigned b0, b1, b2, b3;
+            for (int ks = 0; ks < kBT / 16; ++ks) {
+                unsigned a0, a1, a2, a3, b0, b1, b2, b3, bn0, bn1, bn2, bn3;
+                ldmatrix_x4_t(a0, a1, a2, a3,
+                              smem_addr(Vn_dec + (ks * 16 + vn_r0) * kPadV + vn_c));
                 ldmatrix_x4_t(b0, b1, b2, b3,
-                              smem_addr(buf0 + (ks * 16 + (lane & 7) + (((lane >> 3) & 1) << 3)) * kPadD +
-                                        wk * 32 + np * 16 + (lane >> 4) * 8));
-                mma_bf16(s_reg[2 * np][0], s_reg[2 * np][1], s_reg[2 * np][2], s_reg[2 * np][3],
+                              smem_addr(buf0 + (ks * 16 + k_r0) * kPadD + k_c0));
+                ldmatrix_x4_t(bn0, bn1, bn2, bn3,
+                              smem_addr(buf0 + (ks * 16 + k_r0) * kPadD + k_c0 + 16));
+                mma_bf16(s_reg[0][0], s_reg[0][1], s_reg[0][2], s_reg[0][3],
                          a0, a1, a2, a3, b0, b1);
-                mma_bf16(s_reg[2 * np + 1][0], s_reg[2 * np + 1][1], s_reg[2 * np + 1][2],
-                         s_reg[2 * np + 1][3], a0, a1, a2, a3, b2, b3);
+                mma_bf16(s_reg[1][0], s_reg[1][1], s_reg[1][2], s_reg[1][3],
+                         a0, a1, a2, a3, b2, b3);
+                mma_bf16(s_reg[2][0], s_reg[2][1], s_reg[2][2], s_reg[2][3],
+                         a0, a1, a2, a3, bn0, bn1);
+                mma_bf16(s_reg[3][0], s_reg[3][1], s_reg[3][2], s_reg[3][3],
+                         a0, a1, a2, a3, bn2, bn3);
             }
         }
         __syncthreads();  // Done reading buf0 (K).
