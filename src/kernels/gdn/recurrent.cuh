@@ -404,17 +404,81 @@ __device__ __forceinline__ void staged_record_fast(const StagedParams& p, int ti
     float* const state_ptr =
         p.recurrent + state_layer_offset(src_slot, p.layer) + head_offset;
     __align__(16) float state[kDvPerWarp][kQkPerLane];
-    load_state_tile_cg(state, state_ptr, dv_base, dqk_base);
-    std::int32_t write_bank = 0;
+    GdnPendingFold pf{0, 0};
     if (p.pending != nullptr) {
-        const GdnPendingFold pf{pdl_load_settled(&p.pending[src_slot].commit),
-                                pdl_load_settled(&p.pending[src_slot].bank)};
-        if (pf.commit > 0) {
-            replay_pending_state(p, src_slot, p.layer, pf.bank, pf.commit, qk_head, value_head,
-                                 dv_base, dqk_base, lane, state);
-            store_state_tile(state, state_ptr, dv_base, dqk_base);
-            write_bank = pf.bank ^ 1;
+        pf = {pdl_load_settled(&p.pending[src_slot].commit),
+              pdl_load_settled(&p.pending[src_slot].bank)};
+    }
+    std::int32_t write_bank = 0;
+    if (pf.commit > 0) {
+        const __nv_bfloat16* const rkey_base =
+            p.key_record + record_column(src_slot, p.layer, pf.bank, 0) * gdn_dims::kKeyDim +
+            static_cast<std::int64_t>(qk_head) * kStateDim;
+        const __nv_bfloat16* const rval_base =
+            p.value_record + record_column(src_slot, p.layer, pf.bank, 0) * gdn_dims::kValueDim +
+            static_cast<std::int64_t>(value_head) * kStateDim;
+        for (int task = thread; task < pf.commit * kPacksPerColumn; task += kThreads) {
+            const int token = task / kPacksPerColumn;
+            const int pack  = task - token * kPacksPerColumn;
+            cp_async<16>(&key_raw[token][pack * 8],
+                         rkey_base + static_cast<std::int64_t>(token) * gdn_dims::kKeyDim +
+                             pack * 8);
         }
+        for (int task = thread; task < pf.commit * (kBlockDv / 8); task += kThreads) {
+            const int token = task / (kBlockDv / 8);
+            const int pack  = task - token * (kBlockDv / 8);
+            cp_async<16>(&value_raw[token][pack * 8],
+                         rval_base + static_cast<std::int64_t>(token) * gdn_dims::kValueDim +
+                             tile_dv + pack * 8);
+        }
+        if (thread < pf.commit) {
+            gate_raw[thread] =
+                p.gate_record[record_column(src_slot, p.layer, pf.bank, thread) * kValueHeadCount +
+                              value_head];
+        }
+        cp_commit();
+        load_state_tile_cg(state, state_ptr, dv_base, dqk_base);
+        cp_wait<0>();
+        __syncthreads();
+        for (int token = warp; token < pf.commit; token += kNumWarps) {
+            const RawQkLane key = load_raw_qk_lane(key_raw[token], dqk_base);
+            const float ks      = head_l2_scale(lane_sumsq(key.value), lane);
+            if (lane == 0) {
+                key_scale[token] = ks;
+                decay[token]     = expf(__uint_as_float(gate_raw[token].x));
+            }
+        }
+        __syncthreads();
+        const int local_dv_r  = warp * kDvPerWarp;
+        const int owned_row_r = (lane >> 3) & (kDvPerWarp - 1);
+#pragma unroll 1
+        for (std::int32_t token = 0; token < pf.commit; ++token) {
+            const RawQkLane key_lane = load_raw_qk_lane(key_raw[token], dqk_base);
+            const float key_factor   = key_scale[token];
+            float key[kQkPerLane];
+#pragma unroll
+            for (int c = 0; c < kQkPerLane; ++c) { key[c] = key_lane.value[c] * key_factor; }
+            const float alpha = decay[token];
+            const float beta  = __uint_as_float(gate_raw[token].y);
+            const float v_r   = __bfloat162float(value_raw[token][local_dv_r + owned_row_r]);
+            float partial[kDvPerWarp];
+            row_partials(state, key, partial);
+            const float projection  = gdn_row_sums(partial, lane);
+            const float owned_delta = gdn_delta(beta, v_r, alpha, projection);
+#pragma unroll
+            for (int r = 0; r < kDvPerWarp; ++r) {
+                const float delta = __shfl_sync(kFullWarpMask, owned_delta, r * 8);
+#pragma unroll
+                for (int c = 0; c < kQkPerLane; ++c) {
+                    state[r][c] = gdn_update(alpha, state[r][c], delta, key[c]);
+                }
+            }
+        }
+        store_state_tile(state, state_ptr, dv_base, dqk_base);
+        write_bank = pf.bank ^ 1;
+        __syncthreads();
+    } else {
+        load_state_tile_cg(state, state_ptr, dv_base, dqk_base);
     }
     pdl_wait();
 

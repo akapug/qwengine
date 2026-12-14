@@ -26,7 +26,7 @@ bool aligned(const void* pointer, std::uintptr_t alignment) {
     return pointer != nullptr && (reinterpret_cast<std::uintptr_t>(pointer) & (alignment - 1)) == 0;
 }
 
-constexpr int kDecodeNormWarps  = 1;
+constexpr int kDecodeNormWarps  = 2;
 constexpr int kPrefillNormWarps = 8;
 
 // One warp per (token, value head); each lane owns 4 consecutive dims. Programmatic dependent
