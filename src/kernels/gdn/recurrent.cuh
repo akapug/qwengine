@@ -177,6 +177,9 @@ struct StagedParams {
     std::int64_t qkv_ld;
     const float* g;
     const float* beta;
+    const float* ab;
+    const float* A_log;
+    const float* dt_bias;
     // Records (written by Record, read by Fold / deferred fold).
     __nv_bfloat16* key_record;
     __nv_bfloat16* value_record;
@@ -283,6 +286,7 @@ __device__ __forceinline__ void fold_conv_history(const StagedParams& p, std::in
 
 // Zero-smem, zero-barrier T=1 decode path: prefetches the 60 MB recurrent state tile BEFORE
 // pdl_wait() (overlapping gdn_conv + gdn_gating), then runs bit-exact FP32 recurrence in registers.
+template <bool FusedGate>
 __device__ __forceinline__ void staged_decode_fast(const StagedParams& p, int tile, int b) {
     const int lane                 = static_cast<int>(threadIdx.x);
     const int warp                 = static_cast<int>(threadIdx.y);
@@ -296,6 +300,8 @@ __device__ __forceinline__ void staged_decode_fast(const StagedParams& p, int ti
         static_cast<std::int64_t>(value_head) * kStateDim * kStateDim;
 
     pdl_trigger();
+    const float a_log_val   = FusedGate ? p.A_log[value_head] : 0.0f;
+    const float dt_bias_val = FusedGate ? p.dt_bias[value_head] : 0.0f;
     const std::int32_t src_slot = pdl_load_settled(&p.control[b].source_slot);
     float* const state_ptr =
         p.recurrent + state_layer_offset(src_slot, p.layer) + head_offset;
@@ -319,8 +325,17 @@ __device__ __forceinline__ void staged_decode_fast(const StagedParams& p, int ti
     const float key_factor           = head_l2_scale(lane_sumsq(key_lane.value), lane);
     const RawQkLane query_lane       = load_raw_qk_lane(q_ptr, dqk_base);
     const float query_factor         = head_l2_scale(lane_sumsq(query_lane.value), lane);
-    const float alpha                = expf(pdl_coherent(p.g)[static_cast<std::int64_t>(b) * kValueHeadCount + value_head]);
-    const float beta                 = pdl_coherent(p.beta)[static_cast<std::int64_t>(b) * kValueHeadCount + value_head];
+    float alpha;
+    float beta;
+    if constexpr (FusedGate) {
+        const float* ab_row = pdl_coherent(p.ab) + static_cast<std::int64_t>(b) * gdn_dims::kAbLd;
+        const float g_val   = -expf(a_log_val) * softplus(ab_row[value_head] + dt_bias_val);
+        alpha               = expf(g_val);
+        beta                = sigmoid(ab_row[kValueHeadCount + value_head]);
+    } else {
+        alpha = expf(pdl_coherent(p.g)[static_cast<std::int64_t>(b) * kValueHeadCount + value_head]);
+        beta  = pdl_coherent(p.beta)[static_cast<std::int64_t>(b) * kValueHeadCount + value_head];
+    }
 
     float key[kQkPerLane];
 #pragma unroll
@@ -357,6 +372,7 @@ __device__ __forceinline__ void staged_decode_fast(const StagedParams& p, int ti
 // Verify record path: prefetches the 60 MB recurrent state tile BEFORE pdl_wait() (overlapping
 // gdn_conv_record + gdn_gating), stages all tokens via cp_async into smem (avoiding L1 thrash on
 // coherent strided views), and uses #pragma unroll 1 to keep register pressure low for PDL overlap.
+template <bool FusedGate>
 __device__ __forceinline__ void staged_record_fast(const StagedParams& p, int tile, int b) {
     constexpr int kThreads        = kWarpSize * kNumWarps;
     constexpr int kPacksPerColumn = kStateDim / 8;
@@ -382,6 +398,8 @@ __device__ __forceinline__ void staged_record_fast(const StagedParams& p, int ti
     __shared__ __align__(8) uint2 gate_raw[kMaxWidth];
 
     pdl_trigger();
+    const float a_log_val   = FusedGate ? p.A_log[value_head] : 0.0f;
+    const float dt_bias_val = FusedGate ? p.dt_bias[value_head] : 0.0f;
     const std::int32_t src_slot = pdl_load_settled(&p.control[b].source_slot);
     float* const state_ptr =
         p.recurrent + state_layer_offset(src_slot, p.layer) + head_offset;
@@ -407,9 +425,7 @@ __device__ __forceinline__ void staged_record_fast(const StagedParams& p, int ti
         pdl_coherent(p.q) + b_tok_off * p.qkv_ld + static_cast<std::int64_t>(qk_head) * kStateDim;
     const __nv_bfloat16* const value_base =
         pdl_coherent(p.v) + b_tok_off * p.qkv_ld + static_cast<std::int64_t>(value_head) * kStateDim;
-    const float* const g_ptr    = pdl_coherent(p.g) + b_tok_off * kValueHeadCount;
-    const float* const beta_ptr = pdl_coherent(p.beta) + b_tok_off * kValueHeadCount;
-    const std::int32_t valid    = p.width;
+    const std::int32_t valid = p.width;
 
     for (int task = thread; task < valid * kPacksPerColumn; task += kThreads) {
         const int token = task / kPacksPerColumn;
@@ -423,12 +439,26 @@ __device__ __forceinline__ void staged_record_fast(const StagedParams& p, int ti
         cp_async<16>(&value_raw[token][pack * 8],
                      value_base + token * p.qkv_ld + tile_dv + pack * 8);
     }
-    for (int token = thread; token < valid; token += kThreads) {
-        const std::int64_t offset = static_cast<std::int64_t>(token) * kValueHeadCount + value_head;
-        cp_async<4>(&gate_raw[token].x, g_ptr + offset);
-        cp_async<4>(&gate_raw[token].y, beta_ptr + offset);
+    if constexpr (!FusedGate) {
+        const float* const g_ptr    = pdl_coherent(p.g) + b_tok_off * kValueHeadCount;
+        const float* const beta_ptr = pdl_coherent(p.beta) + b_tok_off * kValueHeadCount;
+        for (int token = thread; token < valid; token += kThreads) {
+            const std::int64_t offset = static_cast<std::int64_t>(token) * kValueHeadCount + value_head;
+            cp_async<4>(&gate_raw[token].x, g_ptr + offset);
+            cp_async<4>(&gate_raw[token].y, beta_ptr + offset);
+        }
     }
     cp_commit();
+    if constexpr (FusedGate) {
+        const float* const ab_ptr = pdl_coherent(p.ab) + b_tok_off * gdn_dims::kAbLd;
+        if (thread < valid) {
+            const float* ab_row = ab_ptr + static_cast<std::int64_t>(thread) * gdn_dims::kAbLd;
+            const float g_val   = -expf(a_log_val) * softplus(ab_row[value_head] + dt_bias_val);
+            const float b_val   = sigmoid(ab_row[kValueHeadCount + value_head]);
+            gate_raw[thread]    = make_uint2(__float_as_uint(g_val), __float_as_uint(b_val));
+            decay[thread]       = expf(g_val);
+        }
+    }
     cp_wait<0>();
     __syncthreads();
 
@@ -440,7 +470,9 @@ __device__ __forceinline__ void staged_record_fast(const StagedParams& p, int ti
         if (lane == 0) {
             key_scale[token]   = ks;
             query_scale[token] = qs;
-            decay[token]       = expf(__uint_as_float(gate_raw[token].x));
+            if constexpr (!FusedGate) {
+                decay[token] = expf(__uint_as_float(gate_raw[token].x));
+            }
         }
     }
 
@@ -552,18 +584,18 @@ __device__ __forceinline__ void staged_fold_fast(const StagedParams& p,
 
 // Decode and record launch one CTA per (tile, batch_idx) (grid kValueHeadCount x B x kStateTiles);
 // fold grid sweeps tiles per batch_idx = blockIdx.y.
-template <StagedMode Mode>
+template <StagedMode Mode, bool FusedGate = false>
 __global__ void __launch_bounds__(kWarpSize* kNumWarps, 4)
     gdn_staged_kernel(const __grid_constant__ StagedParams p) {
     const int b = static_cast<int>(blockIdx.y);
     if constexpr (Mode == StagedMode::Decode) {
         const int tile = static_cast<int>(blockIdx.z * gridDim.x + blockIdx.x);
-        staged_decode_fast(p, tile, b);
+        staged_decode_fast<FusedGate>(p, tile, b);
         return;
     }
     if constexpr (Mode == StagedMode::Record) {
         const int tile = static_cast<int>(blockIdx.z * gridDim.x + blockIdx.x);
-        staged_record_fast(p, tile, b);
+        staged_record_fast<FusedGate>(p, tile, b);
         return;
     }
     constexpr int kTilesPerLayer = kValueHeadCount * kStateTiles;

@@ -73,21 +73,27 @@ __device__ __forceinline__ std::int64_t conv_record_col(std::int32_t slot, std::
            bank * kConvBankStride + token;
 }
 
-__device__ __forceinline__ void apply_pending_conv_fold2(
+__device__ __forceinline__ void load_conv_history2(
     __nv_bfloat162& s0, __nv_bfloat162& s1, __nv_bfloat162& s2,
-    const __nv_bfloat16* __restrict__ conv_record, std::int32_t slot, std::int32_t layer,
-    std::int64_t c2, const GdnPendingFold& pf) {
+    const __nv_bfloat16* __restrict__ history, const __nv_bfloat16* __restrict__ conv_record,
+    std::int32_t slot, std::int32_t layer, std::int64_t c2, const GdnPendingFold& pf) {
+    if (pf.commit <= 0) {
+        s0 = ld_bf162_cg(history + c2);
+        s1 = ld_bf162_cg(history + kConvC + c2);
+        s2 = ld_bf162_cg(history + 2 * kConvC + c2);
+        return;
+    }
     const __nv_bfloat16* rec =
         conv_record + conv_record_col(slot, layer, pf.bank, 0) * kConvC + c2;
     const auto tap = [&](std::int32_t t) {
         return ld_bf162_cg(rec + static_cast<std::int64_t>(t) * kConvC);
     };
     if (pf.commit == 1) {
-        s0 = s1;
-        s1 = s2;
+        s0 = ld_bf162_cg(history + kConvC + c2);
+        s1 = ld_bf162_cg(history + 2 * kConvC + c2);
         s2 = tap(0);
     } else if (pf.commit == 2) {
-        s0 = s2;
+        s0 = ld_bf162_cg(history + 2 * kConvC + c2);
         s1 = tap(0);
         s2 = tap(1);
     } else {
@@ -115,16 +121,12 @@ __global__ void conv_decode_kernel(const __nv_bfloat16* __restrict__ x,
     const float4 w0        = conv_weight(weight, c2);
     const float4 w1        = conv_weight(weight, c2 + 1);
     __nv_bfloat16* history = conv_states + conv_history_offset(sl, layer);
-    __nv_bfloat162 s0      = ld_bf162_cg(history + c2);
-    __nv_bfloat162 s1      = ld_bf162_cg(history + kConvC + c2);
-    __nv_bfloat162 s2      = ld_bf162_cg(history + 2 * kConvC + c2);
+    GdnPendingFold pf{0, 0};
     if (pending != nullptr && conv_record != nullptr) {
-        const GdnPendingFold pf{pdl_load_settled(&pending[sl].commit),
-                                pdl_load_settled(&pending[sl].bank)};
-        if (pf.commit > 0) {
-            apply_pending_conv_fold2(s0, s1, s2, conv_record, sl, layer, c2, pf);
-        }
+        pf = {pdl_load_settled(&pending[sl].commit), pdl_load_settled(&pending[sl].bank)};
     }
+    __nv_bfloat162 s0, s1, s2;
+    load_conv_history2(s0, s1, s2, history, conv_record, sl, layer, c2, pf);
     pdl_wait();
     const __nv_bfloat162 x0 =
         load_vec<__nv_bfloat162>(pdl_coherent(x) + static_cast<std::int64_t>(b) * kXLd + c2);
@@ -155,20 +157,18 @@ __global__ void conv_record_kernel(const __nv_bfloat16* __restrict__ x,
     const float4 w0        = conv_weight(weight, c2);
     const float4 w1        = conv_weight(weight, c2 + 1);
     __nv_bfloat16* history = conv_states + conv_history_offset(sl, layer);
-    __nv_bfloat162 s0      = ld_bf162_cg(history + c2);
-    __nv_bfloat162 s1      = ld_bf162_cg(history + kConvC + c2);
-    __nv_bfloat162 s2      = ld_bf162_cg(history + 2 * kConvC + c2);
-    std::int32_t write_bank = 0;
+    GdnPendingFold pf{0, 0};
     if (pending != nullptr) {
-        const GdnPendingFold pf{pdl_load_settled(&pending[sl].commit),
-                                pdl_load_settled(&pending[sl].bank)};
-        if (pf.commit > 0) {
-            apply_pending_conv_fold2(s0, s1, s2, conv_record, sl, layer, c2, pf);
-            store_vec(history + c2, s0);
-            store_vec(history + kConvC + c2, s1);
-            store_vec(history + 2 * kConvC + c2, s2);
-            write_bank = pf.bank ^ 1;
-        }
+        pf = {pdl_load_settled(&pending[sl].commit), pdl_load_settled(&pending[sl].bank)};
+    }
+    __nv_bfloat162 s0, s1, s2;
+    load_conv_history2(s0, s1, s2, history, conv_record, sl, layer, c2, pf);
+    std::int32_t write_bank = 0;
+    if (pf.commit > 0) {
+        store_vec(history + c2, s0);
+        store_vec(history + kConvC + c2, s1);
+        store_vec(history + 2 * kConvC + c2, s2);
+        write_bank = pf.bank ^ 1;
     }
     pdl_wait();
     const __nv_bfloat16* xs = pdl_coherent(x) + static_cast<std::int64_t>(b * tokens) * kXLd + c2;

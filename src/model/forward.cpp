@@ -224,9 +224,9 @@ void Forward::gdn(int32_t l, const StepIo& io, cudaStream_t s, int32_t loop_pass
     const cudaStream_t aux = fork_aux(io, s);
     if (aux) {
         dense(ws.mix, T, w.ab, k::linear_store_f32(ws.ab), aux);
-        k::gdn_gating(ws.ab, w.A_log.data, w.dt_bias.data, ws.g, ws.beta, T, aux);
     }
     dense(ws.mix, T, w.qkvz, k::linear_store_bf16(ws.qkvz), s);
+    const k::GdnFusedGate fg{ws.ab, w.A_log.data, w.dt_bias.data};
     switch (io.pass) {
     case Pass::Prefill: {
         // Overlap w.ab + gdn_gating on aux_stream with gdn_conv_prefill on main stream;
@@ -254,18 +254,17 @@ void Forward::gdn(int32_t l, const StepIo& io, cudaStream_t s, int32_t loop_pass
         k::gdn_conv_decode(ws.qkvz, w.conv.data, st.gdn_pool(loop_pass), gi, st.gdn_control(),
                            ws.conv_out, s, 1, &st.gdn_records(loop_pass));
         if (aux) join_aux(s);
-        else k::gdn_gating(ws.ab, w.A_log.data, w.dt_bias.data, ws.g, ws.beta, T, s);
-        k::gdn_recurrent_decode(ws.conv_out, ws.g, ws.beta, st.gdn_pool(loop_pass), gi,
-                                st.gdn_control(), ws.core, s, 1, &st.gdn_records(loop_pass));
+        k::gdn_recurrent_decode(ws.conv_out, nullptr, nullptr, st.gdn_pool(loop_pass), gi,
+                                st.gdn_control(), ws.core, s, 1, &st.gdn_records(loop_pass), &fg);
         break;
     case Pass::Verify:
         if (!aux) dense(ws.mix, T, w.ab, k::linear_store_f32(ws.ab), s);
         k::gdn_conv_record(ws.qkvz, w.conv.data, st.gdn_pool(loop_pass), gi, st.gdn_control(),
                            st.gdn_records(loop_pass), T, ws.conv_out, s);
         if (aux) join_aux(s);
-        else k::gdn_gating(ws.ab, w.A_log.data, w.dt_bias.data, ws.g, ws.beta, T, s);
-        k::gdn_recurrent_record(ws.conv_out, ws.g, ws.beta, st.gdn_pool(loop_pass), gi,
-                                st.gdn_control(), st.gdn_records(loop_pass), T, ws.core, s);
+        k::gdn_recurrent_record(ws.conv_out, nullptr, nullptr, st.gdn_pool(loop_pass), gi,
+                                st.gdn_control(), st.gdn_records(loop_pass), T, ws.core, s, 1,
+                                &fg);
         break;
     }
     k::gdn_out_norm(ws.core, ws.qkvz + dims::kGdnConvChannels, dims::kGdnQkvzRows, w.norm.data,

@@ -497,20 +497,32 @@ void test_gdn_deferred_fold_exactness() {
     for (int st = 0; st < 3; ++st) {
         std::vector<__nv_bfloat16> h_qkvz(std::size_t(T) * dims::kGdnQkvzRows);
         for (auto& x : h_qkvz) x = __float2bfloat16(dist(rng));
-        std::vector<float> h_g(std::size_t(T) * dims::kGdnValueHeads),
-            h_beta(std::size_t(T) * dims::kGdnValueHeads);
-        for (auto& x : h_g) x = -std::fabs(dist(rng)) - 0.05f;
-        for (auto& x : h_beta) x = 1.0f / (1.0f + std::exp(-dist(rng)));
+        std::vector<float> h_ab(std::size_t(T) * gdn_dims::kAbLd);
+        std::vector<float> h_alog(gdn_dims::kValueHeads), h_bias(gdn_dims::kValueHeads);
+        for (auto& x : h_ab) x = dist(rng);
+        for (auto& x : h_alog) x = dist(rng) * 0.5f;
+        for (auto& x : h_bias) x = dist(rng) * 0.5f;
 
         DeviceBuffer d_qkvz(h_qkvz.size() * sizeof(__nv_bfloat16));
-        DeviceBuffer d_g(h_g.size() * sizeof(float)), d_beta(h_beta.size() * sizeof(float));
+        DeviceBuffer d_ab(h_ab.size() * sizeof(float));
+        DeviceBuffer d_alog(h_alog.size() * sizeof(float));
+        DeviceBuffer d_bias(h_bias.size() * sizeof(float));
+        DeviceBuffer d_g(std::size_t(T) * dims::kGdnValueHeads * sizeof(float));
+        DeviceBuffer d_beta(std::size_t(T) * dims::kGdnValueHeads * sizeof(float));
         DeviceBuffer d_cde(std::size_t(T) * dims::kGdnConvChannels * sizeof(__nv_bfloat16));
         DeviceBuffer d_cre(std::size_t(T) * dims::kGdnConvChannels * sizeof(__nv_bfloat16));
         DeviceBuffer d_ode(std::size_t(T) * gdn_dims::kValueDim * sizeof(__nv_bfloat16));
         DeviceBuffer d_ore(std::size_t(T) * gdn_dims::kValueDim * sizeof(__nv_bfloat16));
         CUDA_CHECK(cudaMemcpy(d_qkvz.p, h_qkvz.data(), d_qkvz.bytes, cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaMemcpy(d_g.p, h_g.data(), d_g.bytes, cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaMemcpy(d_beta.p, h_beta.data(), d_beta.bytes, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_ab.p, h_ab.data(), d_ab.bytes, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_alog.p, h_alog.data(), d_alog.bytes, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_bias.p, h_bias.data(), d_bias.bytes, cudaMemcpyHostToDevice));
+        gdn_gating(static_cast<const float*>(d_ab.p), static_cast<const float*>(d_alog.p),
+                   static_cast<const float*>(d_bias.p), static_cast<float*>(d_g.p),
+                   static_cast<float*>(d_beta.p), T, nullptr);
+        const GdnFusedGate fg{static_cast<const float*>(d_ab.p),
+                              static_cast<const float*>(d_alog.p),
+                              static_cast<const float*>(d_bias.p)};
 
         std::vector<GdnStepControl> ctrl(B);
         for (int b = 0; b < B; ++b) ctrl[b] = {slots[st][b], slots[st][b], commits[st][b], 0};
@@ -522,9 +534,9 @@ void test_gdn_deferred_fold_exactness() {
                         static_cast<const GdnStepControl*>(d_ctrl.p), rec_def, W,
                         static_cast<__nv_bfloat16*>(d_cde.p), nullptr, B);
         gdn_recurrent_record(static_cast<const __nv_bfloat16*>(d_cde.p),
-                             static_cast<const float*>(d_g.p), static_cast<const float*>(d_beta.p),
+                             nullptr, nullptr,
                              pool_def, 0, static_cast<const GdnStepControl*>(d_ctrl.p), rec_def, W,
-                             static_cast<__nv_bfloat16*>(d_ode.p), nullptr, B);
+                             static_cast<__nv_bfloat16*>(d_ode.p), nullptr, B, &fg);
         for (int b = 0; b < B; ++b) {
             const int sl = slots[st][b];
             const int wb = (h_pend[sl].commit > 0) ? (h_pend[sl].bank ^ 1) : 0;
@@ -575,7 +587,64 @@ void test_gdn_deferred_fold_exactness() {
             require(c1[i] == c2[i], "deferred GDN final conv state mismatch");
         }
     }
-    std::cout << "  gdn_deferred_fold + bf16x2 conv (3 steps bank 0/1 + flush): BIT-EXACT\n";
+    // Also verify fused-gating T=1 decode matches unfused gdn_gating + gdn_recurrent_decode bit-for-bit.
+    {
+        std::vector<__nv_bfloat16> h_qkvz1(std::size_t(B) * dims::kGdnQkvzRows);
+        for (auto& x : h_qkvz1) x = __float2bfloat16(dist(rng));
+        std::vector<float> h_ab1(std::size_t(B) * gdn_dims::kAbLd);
+        std::vector<float> h_alog1(gdn_dims::kValueHeads), h_bias1(gdn_dims::kValueHeads);
+        for (auto& x : h_ab1) x = dist(rng);
+        for (auto& x : h_alog1) x = dist(rng) * 0.5f;
+        for (auto& x : h_bias1) x = dist(rng) * 0.5f;
+        DeviceBuffer d_q1(h_qkvz1.size() * sizeof(__nv_bfloat16));
+        DeviceBuffer d_ab1(h_ab1.size() * sizeof(float));
+        DeviceBuffer d_al1(h_alog1.size() * sizeof(float));
+        DeviceBuffer d_bi1(h_bias1.size() * sizeof(float));
+        DeviceBuffer d_g1(std::size_t(B) * gdn_dims::kValueHeads * sizeof(float));
+        DeviceBuffer d_b1(std::size_t(B) * gdn_dims::kValueHeads * sizeof(float));
+        DeviceBuffer d_c1(std::size_t(B) * dims::kGdnConvChannels * sizeof(__nv_bfloat16));
+        DeviceBuffer d_c2(std::size_t(B) * dims::kGdnConvChannels * sizeof(__nv_bfloat16));
+        DeviceBuffer d_o1(std::size_t(B) * gdn_dims::kValueDim * sizeof(__nv_bfloat16));
+        DeviceBuffer d_o2(std::size_t(B) * gdn_dims::kValueDim * sizeof(__nv_bfloat16));
+        CUDA_CHECK(cudaMemcpy(d_q1.p, h_qkvz1.data(), d_q1.bytes, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_ab1.p, h_ab1.data(), d_ab1.bytes, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_al1.p, h_alog1.data(), d_al1.bytes, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_bi1.p, h_bias1.data(), d_bi1.bytes, cudaMemcpyHostToDevice));
+        gdn_gating(static_cast<const float*>(d_ab1.p), static_cast<const float*>(d_al1.p),
+                   static_cast<const float*>(d_bi1.p), static_cast<float*>(d_g1.p),
+                   static_cast<float*>(d_b1.p), B, nullptr);
+        std::vector<GdnStepControl> c1_ctrl(B);
+        for (int b = 0; b < B; ++b) c1_ctrl[b] = {b, b, 1, 0};
+        DeviceBuffer d_c1_ctrl(c1_ctrl.size() * sizeof(GdnStepControl));
+        CUDA_CHECK(cudaMemcpy(d_c1_ctrl.p, c1_ctrl.data(), d_c1_ctrl.bytes, cudaMemcpyHostToDevice));
+        const GdnFusedGate fg1{static_cast<const float*>(d_ab1.p),
+                               static_cast<const float*>(d_al1.p),
+                               static_cast<const float*>(d_bi1.p)};
+        gdn_conv_decode(static_cast<const __nv_bfloat16*>(d_q1.p),
+                        static_cast<const float*>(d_cw.p), pool_def, 0,
+                        static_cast<const GdnStepControl*>(d_c1_ctrl.p),
+                        static_cast<__nv_bfloat16*>(d_c1.p), nullptr, B, &rec_def);
+        gdn_recurrent_decode(static_cast<const __nv_bfloat16*>(d_c1.p), nullptr, nullptr, pool_def,
+                             0, static_cast<const GdnStepControl*>(d_c1_ctrl.p),
+                             static_cast<__nv_bfloat16*>(d_o1.p), nullptr, B, &rec_def, &fg1);
+        gdn_conv_decode(static_cast<const __nv_bfloat16*>(d_q1.p),
+                        static_cast<const float*>(d_cw.p), pool_ref, 0,
+                        static_cast<const GdnStepControl*>(d_c1_ctrl.p),
+                        static_cast<__nv_bfloat16*>(d_c2.p), nullptr, B, &rec_ref);
+        gdn_recurrent_decode(static_cast<const __nv_bfloat16*>(d_c2.p),
+                             static_cast<const float*>(d_g1.p), static_cast<const float*>(d_b1.p),
+                             pool_ref, 0, static_cast<const GdnStepControl*>(d_c1_ctrl.p),
+                             static_cast<__nv_bfloat16*>(d_o2.p), nullptr, B, &rec_ref);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        std::vector<uint16_t> o1(std::size_t(B) * gdn_dims::kValueDim),
+            o2(std::size_t(B) * gdn_dims::kValueDim);
+        CUDA_CHECK(cudaMemcpy(o1.data(), d_o1.p, d_o1.bytes, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(o2.data(), d_o2.p, d_o2.bytes, cudaMemcpyDeviceToHost));
+        for (std::size_t i = 0; i < o1.size(); ++i) {
+            require(o1[i] == o2[i], "fused GDN decode gating mismatch");
+        }
+    }
+    std::cout << "  gdn_deferred_fold + fused gating + bf16x2 conv (3 steps bank 0/1 + decode + flush): BIT-EXACT\n";
 }
 
 void test_indexer_select_exact() {

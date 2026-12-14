@@ -176,14 +176,13 @@ void profile_step_breakdown(ModelRuntime& rt, int32_t T, int iters) {
                     dense_bf16(ws.mix, gw.ab, k::linear_store_f32(ws.ab));
                 });
                 us["05_gdn_conv_rec_norm_x30"] += timer.measure_us(s, [&] {
+                    const k::GdnFusedGate fg{ws.ab, gw.A_log.data, gw.dt_bias.data};
                     if (T == 1) {
                         k::gdn_conv_decode(ws.qkvz, gw.conv.data, st.gdn_pool(), gi, st.gdn_control(), ws.conv_out, s);
-                        k::gdn_gating(ws.ab, gw.A_log.data, gw.dt_bias.data, ws.g, ws.beta, T, s);
-                        k::gdn_recurrent_decode(ws.conv_out, ws.g, ws.beta, st.gdn_pool(), gi, st.gdn_control(), ws.core, s);
+                        k::gdn_recurrent_decode(ws.conv_out, nullptr, nullptr, st.gdn_pool(), gi, st.gdn_control(), ws.core, s, 1, nullptr, &fg);
                     } else {
                         k::gdn_conv_record(ws.qkvz, gw.conv.data, st.gdn_pool(), gi, st.gdn_control(), st.gdn_records(), T, ws.conv_out, s);
-                        k::gdn_gating(ws.ab, gw.A_log.data, gw.dt_bias.data, ws.g, ws.beta, T, s);
-                        k::gdn_recurrent_record(ws.conv_out, ws.g, ws.beta, st.gdn_pool(), gi, st.gdn_control(), st.gdn_records(), T, ws.core, s);
+                        k::gdn_recurrent_record(ws.conv_out, nullptr, nullptr, st.gdn_pool(), gi, st.gdn_control(), st.gdn_records(), T, ws.core, s, 1, &fg);
                     }
                     k::gdn_out_norm(ws.core, ws.qkvz + dims::kGdnConvChannels, dims::kGdnQkvzRows, gw.norm.data, ws.normed, T, s);
                 });

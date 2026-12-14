@@ -149,7 +149,16 @@ void gdn_gating(const float* ab, const float* A_log, const float* dt_bias, float
                 std::int32_t tokens, cudaStream_t stream);
 
 // ---------------------------------------------------------------------------------------------
-// Recurrence. conv_out BF16 [T][10240] supplies q/k/v; g/beta FP32 [T][48]; core BF16 [T][6144].
+// Optional fused-gating inputs passed directly to gdn_recurrent_decode / gdn_recurrent_record,
+// eliminating the standalone gdn_gating launch and ws.g/ws.beta round-trip.
+struct GdnFusedGate {
+    const float* ab      = nullptr;  // FP32 [T][64] = a(32) | b(32)
+    const float* A_log   = nullptr;  // FP32 [32]
+    const float* dt_bias = nullptr;  // FP32 [32]
+};
+
+// Recurrence. conv_out BF16 [T][10240] supplies q/k/v; g/beta FP32 [T][48] (or fused_gate);
+// core BF16 [T][6144].
 
 // T = 1, in place on (control[b].source_slot, layer) for b < batch.
 // When `records != nullptr`, folds any pending deferred recurrent columns in-register first.
@@ -157,7 +166,8 @@ void gdn_recurrent_decode(const __nv_bfloat16* conv_out, const float* g, const f
                           const GdnStatePool& pool, std::int32_t layer,
                           const GdnStepControl* control, __nv_bfloat16* core,
                           cudaStream_t stream, std::int32_t batch = 1,
-                          const GdnRecords* records = nullptr);
+                          const GdnRecords* records = nullptr,
+                          const GdnFusedGate* fused_gate = nullptr);
 
 // T = 1..16 verify columns per sequence from (control[b].source_slot, layer); folds any pending
 // deferred columns from the previous verify step in-register before running the new columns.
@@ -165,7 +175,8 @@ void gdn_recurrent_record(const __nv_bfloat16* conv_out, const float* g, const f
                           const GdnStatePool& pool, std::int32_t layer,
                           const GdnStepControl* control, const GdnRecords& records,
                           std::int32_t tokens, __nv_bfloat16* core, cudaStream_t stream,
-                          std::int32_t batch = 1);
+                          std::int32_t batch = 1,
+                          const GdnFusedGate* fused_gate = nullptr);
 
 // One launch for layers [layer_begin, layer_end) (and all `batch` sequences): replays record
 // columns [0, commit[b]) from source_slot into destination_slot.

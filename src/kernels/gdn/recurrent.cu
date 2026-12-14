@@ -40,12 +40,18 @@ void require_records(const GdnRecords& records, const char* op) {
 }
 
 StagedParams source_params(const __nv_bfloat16* conv_out, const float* g, const float* beta,
-                           const GdnStatePool& pool, std::int32_t layer,
-                           const GdnStepControl* control, __nv_bfloat16* core,
+                           const GdnFusedGate* fused_gate, const GdnStatePool& pool,
+                           std::int32_t layer, const GdnStepControl* control, __nv_bfloat16* core,
                            std::int32_t width, const char* op) {
     require_pool(pool, layer, control, op);
-    require(aligned(conv_out, 16) && aligned(g, 4) && aligned(beta, 4) && aligned(core, 2), op,
-            "invalid tensor pointer");
+    require(aligned(conv_out, 16) && aligned(core, 2), op, "invalid tensor pointer");
+    if (fused_gate != nullptr) {
+        require(aligned(fused_gate->ab, 4) && aligned(fused_gate->A_log, 4) &&
+                    aligned(fused_gate->dt_bias, 4),
+                op, "invalid fused gate pointer");
+    } else {
+        require(aligned(g, 4) && aligned(beta, 4), op, "invalid tensor pointer");
+    }
     StagedParams p{};
     p.q         = conv_out;
     p.k         = conv_out + gdn_dims::kKeyDim;
@@ -53,6 +59,11 @@ StagedParams source_params(const __nv_bfloat16* conv_out, const float* g, const 
     p.qkv_ld    = gdn_dims::kConvChannels;
     p.g         = g;
     p.beta      = beta;
+    if (fused_gate != nullptr) {
+        p.ab      = fused_gate->ab;
+        p.A_log   = fused_gate->A_log;
+        p.dt_bias = fused_gate->dt_bias;
+    }
     p.recurrent = pool.recurrent;
     p.control   = control;
     p.out       = core;
@@ -72,10 +83,11 @@ __global__ void gdn_swap_slots_kernel(GdnStepControl* control) {
 void gdn_recurrent_decode(const __nv_bfloat16* conv_out, const float* g, const float* beta,
                           const GdnStatePool& pool, std::int32_t layer,
                           const GdnStepControl* control, __nv_bfloat16* core,
-                          cudaStream_t stream, std::int32_t batch, const GdnRecords* records) {
+                          cudaStream_t stream, std::int32_t batch, const GdnRecords* records,
+                          const GdnFusedGate* fused_gate) {
     require(batch >= 1, "gdn_recurrent_decode", "batch must be positive");
-    StagedParams p =
-        source_params(conv_out, g, beta, pool, layer, control, core, 1, "gdn_recurrent_decode");
+    StagedParams p = source_params(conv_out, g, beta, fused_gate, pool, layer, control, core, 1,
+                                   "gdn_recurrent_decode");
     if (records != nullptr) {
         p.key_record   = records->key;
         p.value_record = records->value;
@@ -83,25 +95,38 @@ void gdn_recurrent_decode(const __nv_bfloat16* conv_out, const float* g, const f
         p.pending      = records->pending;
     }
     const dim3 grid(gdn::kValueHeadCount, static_cast<unsigned>(batch), gdn::kStateTiles);
-    CUDA_CHECK(pdl_launch(gdn::gdn_staged_kernel<StagedMode::Decode>, grid, kBlock, 0, stream, p));
+    if (fused_gate != nullptr) {
+        CUDA_CHECK(pdl_launch(gdn::gdn_staged_kernel<StagedMode::Decode, true>, grid, kBlock, 0,
+                              stream, p));
+    } else {
+        CUDA_CHECK(pdl_launch(gdn::gdn_staged_kernel<StagedMode::Decode, false>, grid, kBlock, 0,
+                              stream, p));
+    }
 }
 
 void gdn_recurrent_record(const __nv_bfloat16* conv_out, const float* g, const float* beta,
                           const GdnStatePool& pool, std::int32_t layer,
                           const GdnStepControl* control, const GdnRecords& records,
                           std::int32_t tokens, __nv_bfloat16* core, cudaStream_t stream,
-                          std::int32_t batch) {
+                          std::int32_t batch, const GdnFusedGate* fused_gate) {
     constexpr const char* kOp = "gdn_recurrent_record";
     require(tokens >= 1 && tokens <= gdn_dims::kMaxRecordWidth, kOp, "tokens must be 1..16");
     require(batch >= 1 && batch <= records.slots, kOp, "batch out of range");
     require_records(records, kOp);
-    StagedParams p = source_params(conv_out, g, beta, pool, layer, control, core, tokens, kOp);
+    StagedParams p =
+        source_params(conv_out, g, beta, fused_gate, pool, layer, control, core, tokens, kOp);
     p.key_record   = records.key;
     p.value_record = records.value;
     p.gate_record  = reinterpret_cast<uint2*>(records.gate);
     p.pending      = records.pending;
     const dim3 grid(gdn::kValueHeadCount, static_cast<unsigned>(batch), gdn::kStateTiles);
-    CUDA_CHECK(pdl_launch(gdn::gdn_staged_kernel<StagedMode::Record>, grid, kBlock, 0, stream, p));
+    if (fused_gate != nullptr) {
+        CUDA_CHECK(pdl_launch(gdn::gdn_staged_kernel<StagedMode::Record, true>, grid, kBlock, 0,
+                              stream, p));
+    } else {
+        CUDA_CHECK(pdl_launch(gdn::gdn_staged_kernel<StagedMode::Record, false>, grid, kBlock, 0,
+                              stream, p));
+    }
 }
 
 void gdn_fold(const GdnStatePool& pool, const GdnRecords& records, const GdnStepControl* control,
