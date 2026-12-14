@@ -49,9 +49,8 @@ struct Fp8A16GemmSchedule {
     static constexpr int kMmaTokens   = kWarpTokens / 8;
     static constexpr int kMmaK        = kBlockK / 16;
     static constexpr int kOperandBytes =
-        kBlockRows * kBlockK * static_cast<int>(sizeof(__nv_bfloat16)) +
-        kActivationStages * kBlockTokens * kBlockK * static_cast<int>(sizeof(__nv_bfloat16)) +
-        kBlockRows * kBlockK;
+        kActivationStages * kBlockRows * kBlockK * static_cast<int>(sizeof(__nv_bfloat16)) +
+        kActivationStages * kBlockTokens * kBlockK * static_cast<int>(sizeof(__nv_bfloat16));
     // FP32 epilogue staging [token][row], row stride kBlockRows + 4 (float4-aligned rows).
     static constexpr int kStageStride = kBlockRows + 4;
     static constexpr int kStageBytes  = kBlockTokens * kStageStride * static_cast<int>(sizeof(float));
@@ -61,7 +60,7 @@ struct Fp8A16GemmSchedule {
     static_assert((kBlockRows % kWarpRows) == 0 && (kBlockTokens % kWarpTokens) == 0);
     static_assert((kWarpRows % 16) == 0 && (kWarpTokens % 8) == 0);
     static_assert(kBlockK == 64 || kBlockK == 128);
-    static_assert(kActivationStages == 1 || kActivationStages == 2);
+    static_assert(kActivationStages == 2);
     static_assert(kMinBlocksPerSm > 0);
     static_assert(kWarps >= 1 && kThreads <= 1024);
     static_assert(kSharedBytes <= 99 * 1024);
@@ -91,9 +90,7 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a16_ge
 
     extern __shared__ __align__(16) unsigned char shared_raw[];
     auto* weight_shared     = reinterpret_cast<__nv_bfloat16*>(shared_raw);
-    auto* activation_shared = weight_shared + BM * BK;
-    auto* code_shared =
-        reinterpret_cast<std::uint8_t*>(activation_shared + Schedule::kActivationStages * BN * BK);
+    auto* activation_shared = weight_shared + Schedule::kActivationStages * BM * BK;
 
     const int tid  = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
@@ -142,59 +139,77 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a16_ge
         }
     };
 
-    const auto stage_codes = [&](int k_tile) {
+    constexpr int kChunksPerRow = BK / 8;
+    constexpr int kTotalChunks  = BM * kChunksPerRow;
+    constexpr int kPerThread    = (kTotalChunks + THREADS - 1) / THREADS;
+
+    const auto load_weight_regs = [&](int k_tile, uint2 (&wreg)[kPerThread]) {
         const int k_begin = k_tile * BK;
-#pragma unroll 1
-        for (int item = tid; item < BM * (BK / 16); item += THREADS) {
-            const int local_row = item / (BK / 16);
-            const int chunk     = item - local_row * (BK / 16);
-            const int row       = row_policy.weight_row(row_begin, local_row);
-            cp_async<16, Schedule::kWeightCache>(
-                &code_shared[local_row * BK + chunk * 16],
-                weight_codes + static_cast<std::int64_t>(row) * K + k_begin + chunk * 16);
+#pragma unroll
+        for (int s = 0; s < kPerThread; ++s) {
+            const int item = tid + s * THREADS;
+            if (item < kTotalChunks) {
+                const int local_row = item / kChunksPerRow;
+                const int col       = (item - local_row * kChunksPerRow) * 8;
+                const int row       = row_policy.weight_row(row_begin, local_row);
+                wreg[s]             = __ldg(reinterpret_cast<const uint2*>(
+                    weight_codes + static_cast<std::int64_t>(row) * K + k_begin + col));
+            }
         }
     };
 
-    const auto widen_codes = [&]() {
-        const int half      = lane >> 4;
-        const int half_lane = lane & 15;
-        for (int row_pair = warp * 2; row_pair < BM; row_pair += Schedule::kWarps * 2) {
-            const int row = row_pair + half;
+    const auto widen_store_weights = [&](int stage, const uint2 (&wreg)[kPerThread]) {
+        __nv_bfloat16* dst_stage = weight_shared + stage * BM * BK;
 #pragma unroll
-            for (int col32 = 0; col32 < BK; col32 += 32) {
-                const int col         = col32 + half_lane * 2;
-                const unsigned packed = static_cast<unsigned>(
-                    *reinterpret_cast<const std::uint16_t*>(&code_shared[row * BK + col]));
-                const unsigned widened = Int8 ? s8x2_to_bf16x2_bits(packed)
-                                              : fp8_e4m3x2_to_bf16x2_bits(packed);
-                store_vec(&weight_shared[row * BK + fp8_a16_shared_col_64(row, col)], widened);
+        for (int s = 0; s < kPerThread; ++s) {
+            const int item = tid + s * THREADS;
+            if (item < kTotalChunks) {
+                const int row      = item / kChunksPerRow;
+                const int col      = (item - row * kChunksPerRow) * 8;
+                const uint2 packed = wreg[s];
+                uint4 wide;
+                if constexpr (Int8) {
+                    wide.x = s8x2_to_bf16x2_bits(packed.x & 0xffffu);
+                    wide.y = s8x2_to_bf16x2_bits(packed.x >> 16);
+                    wide.z = s8x2_to_bf16x2_bits(packed.y & 0xffffu);
+                    wide.w = s8x2_to_bf16x2_bits(packed.y >> 16);
+                } else {
+                    wide.x = fp8_e4m3x2_to_bf16x2_bits(packed.x & 0xffffu);
+                    wide.y = fp8_e4m3x2_to_bf16x2_bits(packed.x >> 16);
+                    wide.z = fp8_e4m3x2_to_bf16x2_bits(packed.y & 0xffffu);
+                    wide.w = fp8_e4m3x2_to_bf16x2_bits(packed.y >> 16);
+                }
+                store_vec(&dst_stage[row * BK + fp8_a16_shared_col_64(row, col)], wide);
             }
         }
     };
 
     stage_activation(0, 0);
-    stage_codes(0);
     cp_commit();
+    {
+        uint2 wreg0[kPerThread];
+        load_weight_regs(0, wreg0);
+        widen_store_weights(0, wreg0);
+    }
 
     constexpr int kTiles = K / BK;
 #pragma unroll 1
     for (int k_tile = 0; k_tile < kTiles; ++k_tile) {
-        const int stage = k_tile % Schedule::kActivationStages;
+        const int stage = k_tile & 1;
         cp_wait<0>();
         __syncthreads();
 
-        widen_codes();
-        __syncthreads();
-
         const int next = k_tile + 1;
+        uint2 next_w[kPerThread];
         if (next < kTiles) {
-            if constexpr (Schedule::kActivationStages == 2) { stage_activation(next & 1, next); }
-            stage_codes(next);
+            stage_activation(next & 1, next);
             cp_commit();
+            load_weight_regs(next, next_w);
         }
 
         unsigned a_fragments[2][MT][4];
         unsigned b_fragments[2][NT][2];
+        const __nv_bfloat16* w_stage = weight_shared + stage * BM * BK;
         const auto load_fragments = [&](int slot, int k_step) {
 #pragma unroll
             for (int mma_row = 0; mma_row < MT; ++mma_row) {
@@ -202,7 +217,7 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a16_ge
                 const int col = k_step * 16 + a_col_offset;
                 ldmatrix_x4(a_fragments[slot][mma_row][0], a_fragments[slot][mma_row][1],
                             a_fragments[slot][mma_row][2], a_fragments[slot][mma_row][3],
-                            smem_addr(&weight_shared[row * BK + fp8_a16_shared_col_64(row, col)]));
+                            smem_addr(&w_stage[row * BK + fp8_a16_shared_col_64(row, col)]));
             }
 #pragma unroll
             for (int mma_token = 0; mma_token < NT; ++mma_token) {
@@ -233,12 +248,8 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a16_ge
             }
         }
 
-        if constexpr (Schedule::kActivationStages == 1) {
-            if (next < kTiles) {
-                __syncthreads();
-                stage_activation(0, next);
-                cp_commit();
-            }
+        if (next < kTiles) {
+            widen_store_weights(next & 1, next_w);
         }
     }
 
