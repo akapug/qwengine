@@ -812,7 +812,7 @@ void Engine::Impl::process(RequestState& rq) {
         hooks.after_chunk = [&](std::int32_t position) {
             if (position < n && position >= min_snap_pos &&
                 position % engine::kSnapshotInterval == 0) {
-                sessions_->take(*rt_);
+                sessions_->take_staged_async(*rt_);
             }
             push_progress(position);
             if (rq.cancelled.load() && position < n) throw PrefillCancelled{position};

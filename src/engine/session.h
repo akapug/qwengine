@@ -161,6 +161,9 @@ public:
     // Begins an asynchronous D2H snapshot on rt.bg_stream() (overlapping with first_token()).
     // Caller MUST call sync_async() before any subsequent kernel mutates snapshot_regions().
     bool take_async(model::ModelRuntime& rt);
+    // VRAM-staged asynchronous snapshot for mid-prefill chunk boundaries (falls back to synchronous
+    // take() when VRAM headroom is insufficient for the staging buffer).
+    bool take_staged_async(model::ModelRuntime& rt);
     void sync_async();
 
     // Drops snapshots with position > `position` (their state is past a divergence point).

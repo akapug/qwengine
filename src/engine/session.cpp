@@ -322,6 +322,58 @@ bool SessionStore::take_async(model::ModelRuntime& rt) {
     return true;
 }
 
+bool SessionStore::take_staged_async(model::ModelRuntime& rt) {
+    sync_async();
+    if (slots_ == 0) return false;
+    const std::int32_t position = rt.position();
+    if (position <= 0) return false;
+    Entry* target = nullptr;
+    for (Entry& e : entries_) {
+        if (e.position == position) target = &e;
+    }
+    if (target == nullptr) {
+        if (entries_.size() < slots_) {
+            std::unique_ptr<PinnedHostBuffer> buffer;
+            if (!free_.empty()) {
+                buffer = std::move(free_.back());
+                free_.pop_back();
+            } else {
+                try {
+                    buffer = std::make_unique<PinnedHostBuffer>(rt.snapshot_bytes());
+                } catch (const std::exception& error) {
+                    spdlog::warn("session snapshot buffer allocation failed: {}", error.what());
+                    return false;
+                }
+            }
+            entries_.push_back(Entry{.buffer = std::move(buffer)});
+            target = &entries_.back();
+        } else {
+            target = &*std::min_element(entries_.begin(), entries_.end(),
+                                        [](const Entry& a, const Entry& b) {
+                                            return a.last_use < b.last_use;
+                                        });
+        }
+    }
+    if (async_ready_ == nullptr) {
+        if (cudaEventCreateWithFlags(&async_ready_, cudaEventDisableTiming) != cudaSuccess ||
+            cudaEventCreateWithFlags(&async_done_, cudaEventDisableTiming) != cudaSuccess) {
+            return take(rt);
+        }
+    }
+    if (rt.snapshot_to_staged_async(target->buffer->data(), async_ready_, async_done_)) {
+        target->position = position;
+        target->history  = rt.ngram_history();
+        target->last_use = ++clock_;
+        pending_async_   = true;
+        return true;
+    }
+    rt.snapshot_to(target->buffer->data());
+    target->position = position;
+    target->history  = rt.ngram_history();
+    target->last_use = ++clock_;
+    return true;
+}
+
 void SessionStore::drop_above(std::int32_t position) {
     sync_async();
     for (auto it = entries_.begin(); it != entries_.end();) {

@@ -649,6 +649,44 @@ void ModelRuntime::snapshot_to_async(void* host, cudaEvent_t ready_event,
     CUDA_CHECK(cudaEventRecord(done_event, bg_stream_));
 }
 
+bool ModelRuntime::snapshot_to_staged_async(void* host, cudaEvent_t ready_event,
+                                            cudaEvent_t done_event) const {
+    const std::size_t need = snapshot_bytes();
+    if (need == 0) return false;
+    if (snapshot_stage_.bytes < need) {
+        std::size_t free_b = 0, total_b = 0;
+        if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess || free_b < need + (512ULL << 20)) {
+            return false;
+        }
+        try {
+            snapshot_stage_ = DeviceBuffer(need);
+        } catch (...) {
+            return false;
+        }
+    }
+    auto* stage = static_cast<unsigned char*>(snapshot_stage_.p);
+    int32_t core_gdn_lo = 0, core_gdn_hi = dims::kGdnLayers;
+    if (loop_weights_.loaded()) {
+        core_gdn_lo = dims::gdn_index(loop_weights_.core_start());
+        core_gdn_hi = dims::gdn_index(loop_weights_.core_end());
+    }
+    for (int32_t p = 0; p < state_->num_loop_passes(); ++p) {
+        const int32_t lo = (p == 0) ? 0 : core_gdn_lo;
+        const int32_t hi = (p == 0) ? dims::kGdnLayers : core_gdn_hi;
+        kernels::gdn_flush_pending(state_->gdn_pool(p), state_->gdn_records(p), 0, stream_, lo, hi);
+    }
+    std::size_t off = 0;
+    for (const auto& r : state_->snapshot_regions()) {
+        CUDA_CHECK(cudaMemcpyAsync(stage + off, r.data, r.bytes, cudaMemcpyDeviceToDevice, stream_));
+        off += (r.bytes + 255) / 256 * 256;
+    }
+    CUDA_CHECK(cudaEventRecord(ready_event, stream_));
+    CUDA_CHECK(cudaStreamWaitEvent(bg_stream_, ready_event, 0));
+    CUDA_CHECK(cudaMemcpyAsync(host, stage, need, cudaMemcpyDeviceToHost, bg_stream_));
+    CUDA_CHECK(cudaEventRecord(done_event, bg_stream_));
+    return true;
+}
+
 void ModelRuntime::restore_from(const void* host, int32_t position,
                                 const io::NgramHistory& history) {
     if (position < 0 || position > options_.max_context) {
