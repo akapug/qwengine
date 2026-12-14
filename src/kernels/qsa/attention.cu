@@ -66,6 +66,28 @@ struct SharedLayout {
 };
 static_assert(kRows * kOStride * 4 <= kChunkKeys * kStride * 2, "output staging reuses sK");
 
+// Compact K8V8 layout: sQ (4.2 KB, dead after register preload before chunk loop) and sV (unpacked
+// from v_codes after QK^T barrier) both alias sK (16.9 KB), and p_lo is unused (kSplitHiLo=false).
+// Shrinks SMEM 41.1 KB -> 19.2 KB (2 -> 3 CTAs/SM at <=168 regs, STACK:0), freeing SMEM headroom
+// for PDL co-scheduling with qsa_qk_norm_rope and qsa_attention_merge.
+struct SharedLayoutK8V8 {
+    static constexpr int q      = 0;
+    static constexpr int k      = 0;
+    static constexpr int v      = 0;
+    static constexpr int s      = k + kChunkKeys * kStride * 2;
+    static constexpr int p      = s + kRows * kSStride * 4;
+    static constexpr int p_lo   = p;  // unused for K8V8
+    static constexpr int pos    = p + kRows * kPStride * 2;
+    static constexpr int alpha  = pos + kChunkKeys * 4;
+    static constexpr int l      = alpha + kRows * 4;
+    static constexpr int kscale = l + kRows * 4;
+    static constexpr int vscale = kscale + kChunkKeys * 4;
+    static constexpr int u_cur  = vscale + kChunkKeys * 4;
+    static constexpr int bytes  = (u_cur + 4 + 15) & ~15;
+};
+static_assert(kRows * kStride * 2 <= kChunkKeys * kStride * 2, "sQ fits inside sK");
+static_assert(kRows * kOStride * 4 <= kChunkKeys * kStride * 2, "output staging reuses sK");
+
 // K8V4 and K8V8 store Hadamard-rotated K/V and multiply in FP16; BF16 stores K/V as is.
 template <QsaKvFormat Format>
 inline constexpr bool kRotated   = Format != QsaKvFormat::BF16;
@@ -484,26 +506,27 @@ __device__ __forceinline__ void store_output_row(float (&values)[8], int token, 
 }
 
 template <QsaKvFormat Format, bool Split>
-__global__ __launch_bounds__(kThreads, 2) void qsa_attention_kernel(
+__global__ __launch_bounds__(kThreads, Format == QsaKvFormat::K8V8 ? 3 : 2) void qsa_attention_kernel(
     KvPlanes cache, const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ qkv,
     const std::int32_t* __restrict__ positions, const std::int32_t* __restrict__ selected,
     const std::int32_t* __restrict__ counts, std::int32_t splits, float* __restrict__ part_o,
     float* __restrict__ part_ml, __nv_bfloat16* __restrict__ out) {
-    using E = Elem<Format>;
-    using T = typename E::type;
+    using E      = Elem<Format>;
+    using T      = typename E::type;
+    using Layout = std::conditional_t<Format == QsaKvFormat::K8V8, SharedLayoutK8V8, SharedLayout>;
     extern __shared__ __align__(16) std::uint8_t smem[];
-    T* sq        = reinterpret_cast<T*>(smem + SharedLayout::q);
-    T* sk        = reinterpret_cast<T*>(smem + SharedLayout::k);
-    T* sv        = reinterpret_cast<T*>(smem + SharedLayout::v);
-    float* ss    = reinterpret_cast<float*>(smem + SharedLayout::s);
-    T* sp        = reinterpret_cast<T*>(smem + SharedLayout::p);
-    T* sp_lo     = reinterpret_cast<T*>(smem + SharedLayout::p_lo);
-    int* spos    = reinterpret_cast<int*>(smem + SharedLayout::pos);
-    float* salpha = reinterpret_cast<float*>(smem + SharedLayout::alpha);
-    float* sl    = reinterpret_cast<float*>(smem + SharedLayout::l);
-    float* skscale = reinterpret_cast<float*>(smem + SharedLayout::kscale);
-    float* svscale = reinterpret_cast<float*>(smem + SharedLayout::vscale);
-    float* su_cur  = reinterpret_cast<float*>(smem + SharedLayout::u_cur);
+    T* sq         = reinterpret_cast<T*>(smem + Layout::q);
+    T* sk         = reinterpret_cast<T*>(smem + Layout::k);
+    T* sv         = reinterpret_cast<T*>(smem + Layout::v);
+    float* ss     = reinterpret_cast<float*>(smem + Layout::s);
+    T* sp         = reinterpret_cast<T*>(smem + Layout::p);
+    T* sp_lo      = reinterpret_cast<T*>(smem + Layout::p_lo);
+    int* spos     = reinterpret_cast<int*>(smem + Layout::pos);
+    float* salpha = reinterpret_cast<float*>(smem + Layout::alpha);
+    float* sl     = reinterpret_cast<float*>(smem + Layout::l);
+    float* skscale = reinterpret_cast<float*>(smem + Layout::kscale);
+    float* svscale = reinterpret_cast<float*>(smem + Layout::vscale);
+    float* su_cur  = reinterpret_cast<float*>(smem + Layout::u_cur);
 
     // Programmatic dependent (pdl.cuh): wait for qsa_qk_norm_rope_kv_append (and
     // transitively w.qkv) before releasing qsa_attention_merge_kernel via pdl_trigger(),
@@ -1748,9 +1771,11 @@ void launch(const QsaKvCache& cache, const __nv_bfloat16* q, const __nv_bfloat16
             cudaStream_t stream, int32_t first_pos) {
     const KvPlanes planes{cache.k, cache.v, cache.k_scale, cache.v_scale};
     const dim3 grid(static_cast<unsigned>(tokens), qsa::kKvHeads, static_cast<unsigned>(splits));
+    constexpr int kAttnSmem =
+        Format == QsaKvFormat::K8V8 ? SharedLayoutK8V8::bytes : SharedLayout::bytes;
     if (splits > 1) {
         CUDA_CHECK(pdl_launch(qsa_attention_kernel<Format, true>, grid, dim3(kThreads),
-                              SharedLayout::bytes, stream, planes, q, qkv, positions, selected, counts,
+                              kAttnSmem, stream, planes, q, qkv, positions, selected, counts,
                               splits, part_o, part_ml, out));
         CUDA_CHECK(pdl_launch(qsa_attention_merge_kernel<Format>, dim3(tokens * qsa::kHeads),
                               dim3(kMergeThreads), 0, stream, static_cast<const float*>(part_o),
@@ -1777,12 +1802,12 @@ void launch(const QsaKvCache& cache, const __nv_bfloat16* q, const __nv_bfloat16
                 planes, q, qkv, positions, selected, counts, tokens, out);
         } else {
             CUDA_CHECK(pdl_launch(qsa_attention_kernel<Format, false>, grid, dim3(kThreads),
-                                  SharedLayout::bytes, stream, planes, q, qkv, positions, selected, counts,
+                                  kAttnSmem, stream, planes, q, qkv, positions, selected, counts,
                                   1, static_cast<float*>(nullptr), static_cast<float*>(nullptr), out));
         }
     } else {
         CUDA_CHECK(pdl_launch(qsa_attention_kernel<Format, false>, grid, dim3(kThreads),
-                              SharedLayout::bytes, stream, planes, q, qkv, positions, selected, counts,
+                              kAttnSmem, stream, planes, q, qkv, positions, selected, counts,
                               1, static_cast<float*>(nullptr), static_cast<float*>(nullptr), out));
     }
     CUDA_CHECK(cudaGetLastError());
