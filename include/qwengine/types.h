@@ -91,7 +91,7 @@ struct EngineOptions {
     // Empty selects <model_dir>/tokenizer-compat/chat_template.jinja (or <model_dir>/chat_template.jinja).
     std::filesystem::path chat_template_path;
     int device                         = 0;
-    std::uint32_t max_context          = 131072;
+    std::uint32_t max_context          = 131072;  // 0 = auto-size from free VRAM
     std::uint32_t max_pending_requests = 8;
     std::uint32_t pending_timeout_ms   = 30000;
     std::uint32_t prefill_chunk        = 4096;

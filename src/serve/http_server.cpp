@@ -199,9 +199,10 @@ void HttpServer::register_routes() {
 }
 
 void HttpServer::handle_models(const httplib::Request&, httplib::Response& res) const {
-    res.set_content(
-        make_models_list(options_.model_id, unix_time_now(), options_.engine.max_context),
-        "application/json");
+    const std::uint32_t max_ctx =
+        service_ ? service_->memory_summary().max_context : options_.engine.max_context;
+    res.set_content(make_models_list(options_.model_id, unix_time_now(), max_ctx),
+                    "application/json");
 }
 
 void HttpServer::handle_model(const httplib::Request& req, httplib::Response& res) const {
@@ -215,9 +216,10 @@ void HttpServer::handle_model(const httplib::Request& req, httplib::Response& re
         write_openai_error(res, error);
         return;
     }
-    res.set_content(
-        make_model_object(options_.model_id, unix_time_now(), options_.engine.max_context),
-        "application/json");
+    const std::uint32_t max_ctx =
+        service_ ? service_->memory_summary().max_context : options_.engine.max_context;
+    res.set_content(make_model_object(options_.model_id, unix_time_now(), max_ctx),
+                    "application/json");
 }
 
 bool HttpServer::bind() { return server_.bind_to_port(options_.host, options_.port); }

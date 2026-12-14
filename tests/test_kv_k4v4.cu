@@ -1,5 +1,6 @@
 #include "core/device.h"
 #include "kernels/qsa/qsa.h"
+#include "model/state.h"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -209,6 +210,69 @@ void test_fused_append_parity(QsaKvFormat fmt, const char* name) {
     CUDA_CHECK(cudaFree(d_pos));
 }
 
+void test_state_vmm_demand_paging() {
+    qwengine::model::StateOptions sopt;
+    sopt.max_context = 65536;
+    sopt.kv_format   = QsaKvFormat::K8V8;
+    sopt.has_mtp     = false;
+    sopt.has_dflash  = true;
+
+    qwengine::model::ModelState st(sopt);
+    if (!st.is_vmm()) {
+        std::cout << "SKIP state_vmm (VMM not supported on this device)\n";
+        return;
+    }
+    const std::size_t init_mapped = st.mapped_bytes();
+    if (init_mapped >= st.bytes() / 2) {
+        std::cerr << "FAIL: VMM initial mapped bytes too large (" << init_mapped << " vs "
+                  << st.bytes() << ")\n";
+        std::exit(1);
+    }
+    st.reset(nullptr);
+    st.ensure_capacity(20000);
+    if (st.mapped_tokens() < 20000 || st.mapped_bytes() <= init_mapped) {
+        std::cerr << "FAIL: VMM did not grow on ensure_capacity(20000)\n";
+        std::exit(1);
+    }
+    // Verify newly mapped KV and block_keys pages at position 19999 are writable & readable.
+    constexpr int32_t kPos = 19999;
+    std::vector<int32_t> h_pos = {kPos};
+    std::vector<uint16_t> h_qkv(13312, 0x3f80);
+    std::vector<float> h_norm(256, 1.0f);
+    int32_t* d_pos = nullptr;
+    __nv_bfloat16 *d_qkv = nullptr, *d_q = nullptr;
+    float* d_norm = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_pos, sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_qkv, h_qkv.size() * 2));
+    CUDA_CHECK(cudaMalloc(&d_q, 24 * 256 * 2));
+    CUDA_CHECK(cudaMalloc(&d_norm, 256 * sizeof(float)));
+    CUDA_CHECK(cudaMemcpy(d_pos, h_pos.data(), sizeof(int32_t), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_qkv, h_qkv.data(), h_qkv.size() * 2, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_norm, h_norm.data(), 256 * sizeof(float), cudaMemcpyHostToDevice));
+    for (int i = 0; i < 10; ++i) {
+        qsa_qk_norm_rope_kv_append(st.qsa(i).kv, d_qkv, d_norm, d_norm, d_pos, 1, d_q, nullptr,
+                                   nullptr);
+        uint16_t pat = uint16_t(0x4000 + i);
+        CUDA_CHECK(cudaMemcpy(st.qsa(i).block_keys + std::size_t(kPos / 4) * 128, &pat, 2,
+                              cudaMemcpyHostToDevice));
+        uint16_t got = 0;
+        CUDA_CHECK(cudaMemcpy(&got, st.qsa(i).block_keys + std::size_t(kPos / 4) * 128, 2,
+                              cudaMemcpyDeviceToHost));
+        if (got != pat) {
+            std::cerr << "FAIL: VMM block_keys readback mismatch\n";
+            std::exit(1);
+        }
+    }
+    CUDA_CHECK(cudaDeviceSynchronize());
+    st.reset(nullptr);
+    CUDA_CHECK(cudaFree(d_pos));
+    CUDA_CHECK(cudaFree(d_qkv));
+    CUDA_CHECK(cudaFree(d_q));
+    CUDA_CHECK(cudaFree(d_norm));
+    std::cout << "PASS state_vmm_demand_paging: init " << (init_mapped >> 20) << " MiB -> 20K "
+              << (st.mapped_bytes() >> 20) << " MiB / " << (st.bytes() >> 20) << " MiB reserved\n";
+}
+
 }  // namespace
 
 int main() {
@@ -222,6 +286,7 @@ int main() {
     test_fused_append_parity(QsaKvFormat::K8V4, "K8V4");
     test_fused_append_parity(QsaKvFormat::K4V4, "K4V4");
     test_fused_append_parity(QsaKvFormat::BF16, "BF16");
+    test_state_vmm_demand_paging();
     std::cout << "ALL K4V4 TESTS PASSED\n";
     return 0;
 }

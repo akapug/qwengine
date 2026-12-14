@@ -46,6 +46,30 @@ void test_reasoning_effort_and_cli() {
     serve::validate_engine_options(opts);
     require(opts.model_dir == "/tmp/fake" && opts.prefill_chunk == 512 && opts.max_context == 8192,
             "parsed EngineOptions");
+
+    // --ctx auto sets max_context == 0 and passes validate_engine_options; --ctx 0 throws.
+    {
+        EngineOptions auto_opts;
+        const char* auto_argv[] = {"--model-dir", "/tmp/fake", "--ctx", "auto"};
+        int j = 0;
+        while (j < 4) {
+            std::string_view arg = auto_argv[j++];
+            auto val = [&](const char*) { return auto_argv[j++]; };
+            require(serve::parse_engine_flag(arg, val, auto_opts), "parse --ctx auto");
+        }
+        serve::validate_engine_options(auto_opts);
+        require(auto_opts.max_context == 0, "--ctx auto sets max_context = 0");
+
+        bool threw_zero = false;
+        try {
+            EngineOptions bad_opts;
+            const char* z = "0";
+            serve::parse_engine_flag("--ctx", [&](const char*) { return z; }, bad_opts);
+        } catch (const std::invalid_argument&) {
+            threw_zero = true;
+        }
+        require(threw_zero, "--ctx 0 rejected");
+    }
     std::cout << "  reasoning_effort & cli_common ok\n";
 }
 

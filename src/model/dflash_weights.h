@@ -79,7 +79,8 @@ struct DFlashSelectorWeights {
 class DFlashWeights {
 public:
     static DFlashWeights load(const std::filesystem::path& dflash_dir, cudaStream_t stream,
-                              bool dense_bf16 = false);
+                              bool dense_bf16 = false,
+                              std::uint64_t codebook_vram_reserve = 4ull << 30);
 
     DFlashWeights()                                    = default;
     DFlashWeights(DFlashWeights&&) noexcept            = default;

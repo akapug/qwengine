@@ -376,6 +376,10 @@ StepResult StepRunner::first_token(int32_t length) {
     const bool draft_mtp    = mtp_ && rt_.options().max_context - rt_.position() >= kMtpDrafts - 1;
     const bool draft_dflash = dflash_ && rt_.options().max_context - rt_.position() >= 1;
     const bool draft        = draft_mtp || draft_dflash;
+    if (draft_mtp) {
+        rt_.state().ensure_capacity(
+            std::min(rt_.state().capacity(), rt_.position() + kMtpDrafts));
+    }
     if (draft_dflash) {
         rt_.sync_dflash_supplement(s);
         fwd.dflash_draft_block(&out_dev_->anchor, &in_dev_->length, nullptr, &in_dev_->seq,
@@ -402,6 +406,8 @@ StepResult StepRunner::step(int32_t anchor, std::span<const int32_t> drafts, boo
     if (T > rt_.options().max_context - p0) {
         throw std::length_error("step exceeds the context capacity");
     }
+    rt_.state().ensure_capacity(
+        std::min(rt_.state().capacity(), p0 + T + (mtp_ ? kMtpDrafts : 0)));
     const bool draft = (mtp_ && rt_.options().max_context - p0 - T >= kMtpDrafts - 1) ||
                        (dflash_ && rt_.options().max_context - p0 - T >= 1);
     const bool graph = use_graphs_ && ((!mtp_ && !dflash_) || draft);

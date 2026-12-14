@@ -302,18 +302,64 @@ private:
     RuntimeStats local_;
 };
 
+kernels::QsaKvFormat to_qsa_kv(KvCacheStorage kv) {
+    switch (kv) {
+    case KvCacheStorage::K8V8:
+        return kernels::QsaKvFormat::K8V8;
+    case KvCacheStorage::K8V4:
+        return kernels::QsaKvFormat::K8V4;
+    case KvCacheStorage::K4V4:
+        return kernels::QsaKvFormat::K4V4;
+    case KvCacheStorage::BF16:
+        return kernels::QsaKvFormat::BF16;
+    }
+    return kernels::QsaKvFormat::K8V8;
+}
+
+EngineOptions resolve_initial_options(EngineOptions options) {
+    if (options.model_dir.empty()) {
+        throw std::invalid_argument("EngineOptions.model_dir is empty");
+    }
+    if (options.max_context == 0) {
+        if (cudaSetDevice(options.device) != cudaSuccess) {
+            throw StartupError("cannot select CUDA device " + std::to_string(options.device));
+        }
+        const model::ModelConfig cfg = model::ModelConfig::from_model_dir(options.model_dir);
+        std::filesystem::path dflash_dir = options.dflash_dir;
+        if (dflash_dir.empty() && options.speculative.backend == SpeculativeBackend::DFlash &&
+            std::filesystem::exists(options.model_dir / "dflash2" / "config.json")) {
+            dflash_dir = options.model_dir / "dflash2";
+        }
+        const bool dflash = !dflash_dir.empty() &&
+                            (options.speculative.backend == SpeculativeBackend::Auto ||
+                             options.speculative.backend == SpeculativeBackend::DFlash);
+        const bool mtp = !dflash && (options.speculative.backend == SpeculativeBackend::Auto ||
+                                     options.speculative.backend == SpeculativeBackend::Mtp);
+        model::RuntimeOptions ro;
+        ro.model_dir             = options.model_dir;
+        ro.dflash_dir            = dflash ? dflash_dir : std::filesystem::path{};
+        ro.dflash_use_draft_head = options.dflash_use_draft_head;
+        ro.loop_dir              = options.loop_dir;
+        ro.loop_depth            = options.loop_depth;
+        ro.prefill_chunk         = static_cast<std::int32_t>(options.prefill_chunk);
+        ro.kv                    = to_qsa_kv(options.kv_cache);
+        ro.dense_bf16            = options.dense_bf16;
+        ro.mtp                   = mtp;
+        options.max_context = static_cast<std::uint32_t>(
+            model::ModelRuntime::resolve_auto_context(ro, cfg.max_positions));
+        spdlog::info("engine: --ctx auto selected {} tokens", options.max_context);
+    }
+    if (options.max_context >
+        std::uint32_t(std::numeric_limits<std::int32_t>::max() -
+                      (kernels::kQsaKvPageTokens - 1))) {
+        throw std::invalid_argument("max_context exceeds the page-aligned position range");
+    }
+    return options;
+}
+
 Engine::Impl::Impl(EngineOptions engine_options)
-    : options(std::move(engine_options)),
+    : options(resolve_initial_options(std::move(engine_options))),
       frontend([&] {
-          if (options.model_dir.empty()) {
-              throw std::invalid_argument("EngineOptions.model_dir is empty");
-          }
-          if (options.max_context == 0) throw std::invalid_argument("max_context must be positive");
-          if (options.max_context >
-              std::uint32_t(std::numeric_limits<std::int32_t>::max() -
-                            (kernels::kQsaKvPageTokens - 1))) {
-              throw std::invalid_argument("max_context exceeds the page-aligned position range");
-          }
           try {
               return text::Frontend::load(
                   resolve_tokenizer_dir(options.model_dir),
@@ -388,20 +434,7 @@ void Engine::Impl::start_runtime() {
     ro.loop_cd_ref_first     = options.loop_cd_ref_first;
     ro.max_context           = static_cast<std::int32_t>(options.max_context);
     ro.prefill_chunk         = static_cast<std::int32_t>(options.prefill_chunk);
-    switch (options.kv_cache) {
-    case KvCacheStorage::K8V8:
-        ro.kv = kernels::QsaKvFormat::K8V8;
-        break;
-    case KvCacheStorage::K8V4:
-        ro.kv = kernels::QsaKvFormat::K8V4;
-        break;
-    case KvCacheStorage::K4V4:
-        ro.kv = kernels::QsaKvFormat::K4V4;
-        break;
-    case KvCacheStorage::BF16:
-        ro.kv = kernels::QsaKvFormat::BF16;
-        break;
-    }
+    ro.kv                    = to_qsa_kv(options.kv_cache);
     ro.dense_bf16   = options.dense_bf16;
     ro.mtp          = mtp;
     ro.read_threads = options.read_threads;
@@ -445,7 +478,7 @@ void Engine::Impl::start_runtime() {
         rt_->weights().dense_vram_bytes() + rt_->dflash_weights().vram_bytes() +
         rt_->loop_weights().vram_bytes() + rt_->ple_vram_bytes();
     memory.expert_weight_bytes  = rt_->weights().experts_vram_bytes();
-    memory.state_bytes          = rt_->state().bytes();
+    memory.state_bytes          = rt_->state().mapped_bytes();
     memory.workspace_bytes      = rt_->workspace_buffer().bytes();
     memory.host_embed_bytes     = rt_->weights().host_bytes();
     memory.ple_table_bytes      = rt_->ple_store().table_bytes();

@@ -66,6 +66,7 @@ void profile_step_breakdown(ModelRuntime& rt, int32_t T, int iters) {
     const auto& wts = rt.weights();
 
     // Prepare T dummy tokens at current position
+    st.ensure_capacity(std::min(st.capacity(), rt.position() + T));
     std::vector<int32_t> h_toks(T, 100);
     std::vector<int32_t> h_pos(T);
     for (int32_t i = 0; i < T; ++i) h_pos[i] = rt.position() + i;

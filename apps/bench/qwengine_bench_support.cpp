@@ -240,6 +240,7 @@ std::uint32_t resolve_max_context(const std::vector<BenchTest>& tests,
     std::uint32_t required = 0;
     for (const BenchTest& test : tests) required = std::max(required, test.required_context());
     if (explicit_context) {
+        if (*explicit_context == 0) return 0;  // --ctx auto
         if (*explicit_context < required) {
             throw std::invalid_argument("--ctx " + std::to_string(*explicit_context) +
                                         " is below the largest test requirement " +

@@ -33,7 +33,7 @@ namespace qwengine::model {
 
 struct RuntimeOptions {
     std::filesystem::path model_dir;
-    int32_t max_context              = 131072;
+    int32_t max_context              = 131072;  // 0 = auto-size from available VRAM
     int32_t prefill_chunk            = 4096;
     kernels::QsaKvFormat kv          = kernels::QsaKvFormat::K8V8;
     bool dense_bf16                  = false;
@@ -68,6 +68,11 @@ struct PrefillHooks {
 
 class ModelRuntime {
 public:
+    // Computes the largest safe page-aligned context length fitting in current free VRAM
+    // (multiple of 4096, clamped to [4096, model_max_positions]). Requires the CUDA device to be
+    // selected already.
+    static int32_t resolve_auto_context(const RuntimeOptions& options, int32_t model_max_positions);
+
     explicit ModelRuntime(const RuntimeOptions& options);
     ~ModelRuntime();
     ModelRuntime(const ModelRuntime&)            = delete;

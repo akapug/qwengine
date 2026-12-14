@@ -23,6 +23,76 @@ constexpr int32_t kDefaultDraftVocab = 32768;
 
 }  // namespace
 
+int32_t ModelRuntime::resolve_auto_context(const RuntimeOptions& options,
+                                           int32_t model_max_positions) {
+    const int32_t cap_hi =
+        std::max<int32_t>(4096, (model_max_positions / 4096) * 4096);
+    std::size_t free_vram = 0, total_vram = 0;
+    if (cudaMemGetInfo(&free_vram, &total_vram) != cudaSuccess || free_vram == 0) {
+        return std::min<int32_t>(131072, cap_hi);
+    }
+    const bool has_dflash = !options.dflash_dir.empty();
+    const bool has_mtp    = !has_dflash && options.mtp;
+    const bool has_loop   = !options.loop_dir.empty() && options.loop_depth != 1;
+    const int32_t loop_passes =
+        has_loop ? (options.loop_depth > 1 ? options.loop_depth : 2) : 1;
+
+    // Conservative fixed VRAM estimate (excluding embed, state, and workspace).
+    constexpr std::uint64_t kExpertLayerBytes = 432ull << 20;
+    const std::uint64_t experts_est =
+        std::uint64_t(dims::kLayers + (has_mtp ? 1 : 0)) * kExpertLayerBytes;
+    const std::uint64_t dense_est =
+        (options.dense_bf16 ? (5250ull << 20) : (2720ull << 20)) +
+        (has_mtp ? (80ull << 20) : 0);
+    const std::uint64_t dflash_est = has_dflash ? (200ull << 20) : 0;
+    const std::uint64_t draft_est =
+        (has_mtp || (has_dflash && options.dflash_use_draft_head)) ? (100ull << 20) : 0;
+    const std::uint64_t loop_est = has_loop ? (128ull << 20) : 0;
+    constexpr std::uint64_t kAutoHeadroom = 768ull << 20;
+    const std::uint64_t fixed_est =
+        experts_est + dense_est + dflash_est + draft_est + loop_est + kAutoHeadroom;
+    const std::uint64_t embed_bytes =
+        std::uint64_t(dims::kVocab) * std::uint64_t(dims::kHidden) * sizeof(__nv_bfloat16);
+
+    auto fits = [&](int32_t ctx, std::uint64_t extra_reserve) -> bool {
+        StateOptions sopt;
+        sopt.max_context = ctx;
+        sopt.kv_format   = options.kv;
+        sopt.has_mtp     = has_mtp;
+        sopt.has_dflash  = has_dflash;
+        sopt.loop_passes = loop_passes;
+        WorkspaceOptions wsopt;
+        wsopt.max_tokens = std::max<int32_t>(options.prefill_chunk, dims::kMaxStepTokens);
+        wsopt.logit_rows = std::max<int32_t>(options.logit_rows, dims::kMaxStepTokens);
+        wsopt.max_blocks = (ctx + 3) / 4;
+        wsopt.dense_bf16 = options.dense_bf16;
+        wsopt.has_dflash = has_dflash;
+        wsopt.has_loop   = has_loop;
+        const std::uint64_t need =
+            fixed_est + extra_reserve + ModelState::device_bytes(sopt) +
+            WorkspaceBuffer::device_bytes(wsopt);
+        return need <= free_vram;
+    };
+
+    auto max_ctx = [&](std::uint64_t extra_reserve) -> int32_t {
+        if (!fits(4096, extra_reserve)) return 0;
+        int32_t lo = 1, hi = cap_hi / 4096;
+        while (lo < hi) {
+            const int32_t mid = lo + (hi - lo + 1) / 2;
+            if (fits(mid * 4096, extra_reserve)) lo = mid;
+            else hi = mid - 1;
+        }
+        return lo * 4096;
+    };
+
+    const int32_t with_embed = max_ctx(embed_bytes);
+    if (with_embed >= std::min<int32_t>(131072, cap_hi)) {
+        return with_embed;
+    }
+    const int32_t without_embed = max_ctx(0);
+    return std::max<int32_t>(4096, without_embed);
+}
+
 ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
     if (options_.prefill_chunk < dims::kMaxStepTokens ||
         options_.prefill_chunk % dims::kMaxStepTokens != 0) {
@@ -33,6 +103,10 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
 
     const auto t0 = std::chrono::steady_clock::now();
     config_       = ModelConfig::from_model_dir(options_.model_dir);
+    if (options_.max_context == 0) {
+        options_.max_context = resolve_auto_context(options_, config_.max_positions);
+        spdlog::info("runtime: --ctx auto selected {} tokens", options_.max_context);
+    }
     if (options_.max_context > config_.max_positions) {
         throw std::invalid_argument("max_context exceeds model max_position_embeddings (" +
                                     std::to_string(config_.max_positions) + ")");
@@ -55,22 +129,43 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
             const std::size_t n_ov = sf.overlay(ov);
             spdlog::info("runtime: overlaid {} tensors from QWENGINE_MTP_OVERRIDE={}", n_ov, ov);
         }
+        const bool has_loop = !options_.loop_dir.empty() && options_.loop_depth != 1;
         StateOptions est_sopt;
         est_sopt.max_context = options_.max_context;
         est_sopt.kv_format   = options_.kv;
         est_sopt.has_mtp     = options_.mtp;
         est_sopt.has_dflash  = has_dflash;
+        est_sopt.loop_passes = has_loop ? (options_.loop_depth > 1 ? options_.loop_depth : 2) : 1;
         const std::uint64_t est_state_bytes = ModelState::device_bytes(est_sopt);
+        const int32_t est_cap =
+            ((options_.max_context + kernels::kQsaKvPageTokens - 1) / kernels::kQsaKvPageTokens) *
+            kernels::kQsaKvPageTokens;
+        WorkspaceOptions est_wsopt;
+        est_wsopt.max_tokens = options_.prefill_chunk;
+        est_wsopt.logit_rows = options_.logit_rows;
+        est_wsopt.max_blocks = (est_cap + 3) / 4;
+        est_wsopt.dense_bf16 = options_.dense_bf16;
+        est_wsopt.has_dflash = has_dflash;
+        est_wsopt.has_loop   = has_loop;
+        const std::uint64_t est_ws_bytes     = WorkspaceBuffer::device_bytes(est_wsopt);
+        const std::uint64_t est_dflash_bytes = has_dflash ? (200ull << 20) : 0;
+        const std::uint64_t est_draft_bytes =
+            (options_.mtp || (has_dflash && options_.dflash_use_draft_head)) ? (100ull << 20) : 0;
+        const std::uint64_t est_loop_bytes   = has_loop ? (128ull << 20) : 0;
+        constexpr std::uint64_t kHeadroom    = 512ull << 20;  // cuBLASLt + CUDA graphs + margin
+        const std::uint64_t post_dflash_reserve =
+            est_state_bytes + est_ws_bytes + est_draft_bytes + est_loop_bytes + kHeadroom;
+
         WeightsOptions wopt;
         wopt.dense_bf16         = options_.dense_bf16;
         wopt.load_mtp_experts   = options_.mtp;
         wopt.read_threads       = options_.read_threads;
-        wopt.embed_vram_reserve = std::max<std::uint64_t>(4ull << 30, est_state_bytes + (2560ull << 20));
+        wopt.embed_vram_reserve = post_dflash_reserve + est_dflash_bytes;
         weights_                = ModelWeights::load(sf, stream_, wopt);
 
         if (has_dflash) {
-            dflash_weights_ =
-                DFlashWeights::load(options_.dflash_dir, stream_, options_.dense_bf16);
+            dflash_weights_ = DFlashWeights::load(options_.dflash_dir, stream_, options_.dense_bf16,
+                                                  post_dflash_reserve);
         }
 
         if (!options_.loop_dir.empty() && options_.loop_depth != 1) {
@@ -366,6 +461,7 @@ void ModelRuntime::prefill(std::span<const int32_t> tokens, const PrefillHooks* 
     }
     note_dflash_tokens(tokens);
     const int32_t total_end = position_ + int32_t(tokens.size());
+    state_->ensure_capacity(total_end);
     constexpr int32_t kSwaKeepRing = 2048;
     const int32_t swa_keep_from =
         (hooks && hooks->after_chunk)
@@ -634,6 +730,7 @@ void ModelRuntime::restore_full_from(const void* host, int32_t position,
     if (position < 0 || position > options_.max_context) {
         throw std::out_of_range("restore_full_from: position out of range");
     }
+    state_->ensure_capacity(position);
     const auto* src = static_cast<const unsigned char*>(host);
     CUDA_CHECK(cudaStreamSynchronize(stream_));
     for (const auto& r : state_->snapshot_regions()) {
@@ -673,8 +770,14 @@ std::string ModelRuntime::summary() const {
     o << std::fixed << std::setprecision(2)
       << "dense " << double(weights_.dense_vram_bytes()) / kGiB << " GiB, "
       << "NVFP4 experts " << double(weights_.experts_vram_bytes()) / kGiB << " GiB, "
-      << "state " << double(state_->bytes()) / kGiB << " GiB, "
-      << "workspace " << double(workspace_->bytes()) / kGiB << " GiB, "
+      << "state ";
+    if (state_->is_vmm()) {
+        o << double(state_->mapped_bytes()) / kGiB << "/" << double(state_->bytes()) / kGiB
+          << " GiB (vmm), ";
+    } else {
+        o << double(state_->bytes()) / kGiB << " GiB, ";
+    }
+    o << "workspace " << double(workspace_->bytes()) / kGiB << " GiB, "
       << "PLE " << (ple_in_vram() ? "vram " : (ple_store_->is_int4() ? "int4 " : "mmap "))
       << double(ple_in_vram() ? ple_store_->table_bytes() : ple_store_->host_bytes()) / kGiB
       << " GiB, "

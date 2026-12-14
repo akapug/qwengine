@@ -129,7 +129,7 @@ void read_bf16_concat(const SafetensorsModel& model, const std::vector<std::stri
 }  // namespace
 
 DFlashWeights DFlashWeights::load(const std::filesystem::path& dflash_dir, cudaStream_t stream,
-                                  bool dense_bf16) {
+                                  bool dense_bf16, std::uint64_t codebook_vram_reserve) {
     const auto t0 = std::chrono::steady_clock::now();
     DFlashWeights w;
     w.cfg_ = parse_config(dflash_dir);
@@ -261,7 +261,7 @@ DFlashWeights DFlashWeights::load(const std::filesystem::path& dflash_dir, cudaS
     const bool cb_in_vram =
         (force_cb_vram == 1) ||
         (force_cb_vram != 0 && (cudaMemGetInfo(&free_vram, &total_vram) == cudaSuccess) &&
-         (free_vram >= fp8_cur + bf16_cur + cb_total_bytes + (4ull << 30)));
+         (free_vram >= fp8_cur + bf16_cur + cb_total_bytes + codebook_vram_reserve));
 
     if (cb_in_vram) {
         add_bf16_ptr(&w.selector_.predecessor_codebook, dims::kVocab, kernels::kDflashSelectorRank,

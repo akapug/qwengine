@@ -111,7 +111,15 @@ bool parse_engine_flag(std::string_view arg, const RequireValue& value, EngineOp
         else throw std::invalid_argument("invalid --loop-cd-ref (expected first|prev): " +
                                          std::string(ref));
     } else if (arg == "--ctx") {
-        options.max_context = parse_u32(value("--ctx"), "ctx");
+        const char* raw = value("--ctx");
+        if (std::string_view(raw) == "auto") {
+            options.max_context = 0;
+        } else {
+            options.max_context = parse_u32(raw, "ctx");
+            if (options.max_context == 0) {
+                throw std::invalid_argument("--ctx must be positive or 'auto'");
+            }
+        }
     } else if (arg == "--prefill-chunk") {
         options.prefill_chunk = parse_u32(value("--prefill-chunk"), "prefill-chunk");
     } else if (arg == "--spec") {
@@ -178,7 +186,6 @@ bool parse_sampling_flag(std::string_view arg, const RequireValue& value,
 
 void validate_engine_options(const EngineOptions& options) {
     if (options.model_dir.empty()) throw std::invalid_argument("--model-dir is required");
-    if (options.max_context == 0) throw std::invalid_argument("--ctx must be positive");
     if (options.prefill_chunk == 0 || options.prefill_chunk % 8 != 0) {
         throw std::invalid_argument("--prefill-chunk must be a positive multiple of 8");
     }
@@ -196,7 +203,7 @@ std::string engine_flags_usage() {
            "  --loop-depth N            core loop passes (1=off, 2, 3; default: adapter default)\n"
            "  --loop-cd-omega F         LoopCD-Hidden extrapolation weight [0,2] (default: adapter default)\n"
            "  --loop-cd-ref first|prev  LoopCD-Hidden reference pass (default: adapter default)\n"
-           "  --ctx N                   max context tokens (default 131072)\n"
+           "  --ctx N|auto              max context tokens, or 'auto' from free VRAM (default 131072)\n"
            "  --prefill-chunk N         prefill chunk tokens, multiple of 8 (default 4096)\n"
            "  --spec auto|mtp|dflash|lookup|none  speculative decoding source (default auto)\n"
            "  --spec-relaxed TAU[/H]    opt-in FLy entropy-gated relaxed verify (0=lossless default; e.g. 0.5/1.2)\n"

@@ -13,6 +13,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 namespace qwengine::model {
@@ -48,14 +49,25 @@ struct PositionRegion {
 class ModelState {
  public:
   static std::size_t device_bytes(const StateOptions& options);
+  // Physical VRAM mapped at startup when CUDA VMM demand paging is active.
+  static std::size_t initial_device_bytes(const StateOptions& options);
   // Every KV plane and indexer block-key array (address order).
   static std::vector<PositionRegion> position_regions(const StateOptions& options);
 
   // `memory`: device_bytes(options) zero-filled, 256-byte aligned device bytes owned by the caller;
-  // null allocates them.
+  // null allocates them (using CUDA VMM lazy physical backing when supported and capacity > 4096).
   explicit ModelState(const StateOptions& options, void* memory = nullptr);
+  ~ModelState();
   ModelState(const ModelState&) = delete;
   ModelState& operator=(const ModelState&) = delete;
+
+  // Ensures physical backing covers positions [0, needed_tokens) in every PositionRegion.
+  // O(1) inline no-op once mapped; grows in 4096-token increments without moving `base_` or
+  // invalidating captured CUDA graphs.
+  void ensure_capacity(int32_t needed_tokens) {
+    if (needed_tokens <= mapped_tokens_) return;
+    grow_capacity(needed_tokens);
+  }
 
   // New sequence: zeroes everything outside position_regions (those are written before they
   // are read, and their tails may hold elastic expert slots). GDN step control: source =
@@ -63,8 +75,11 @@ class ModelState {
   void reset(cudaStream_t stream);
 
   [[nodiscard]] int32_t capacity() const noexcept { return capacity_; }
+  [[nodiscard]] int32_t mapped_tokens() const noexcept { return mapped_tokens_; }
   [[nodiscard]] int32_t max_blocks() const noexcept { return capacity_ / 4; }
   [[nodiscard]] std::size_t bytes() const noexcept { return bytes_; }
+  [[nodiscard]] std::size_t mapped_bytes() const noexcept { return mapped_bytes_; }
+  [[nodiscard]] bool is_vmm() const noexcept { return vmm_ != nullptr; }
   [[nodiscard]] const StateOptions& options() const noexcept { return options_; }
   [[nodiscard]] unsigned char* base() const noexcept { return base_; }
   [[nodiscard]] kernels::QsaKvFormat kv_format() const noexcept { return options_.kv_format; }
@@ -105,16 +120,23 @@ class ModelState {
   [[nodiscard]] std::vector<Region> snapshot_regions() const;
 
  private:
+  struct VmmBacking;
+  void grow_capacity(int32_t needed_tokens);
+
   StateOptions options_;
   int32_t capacity_ = 0;
+  int32_t mapped_tokens_ = 0;
   int32_t loop_passes_ = 1;
   int32_t base_qsa_caches_ = kQsaCaches;
   int32_t core_qsa_first_ = 0;
   int32_t core_qsa_count_ = 0;
   int32_t num_qsa_caches_ = kQsaCaches;
-  DeviceBuffer buffer_;  // when the state owns its memory
+  DeviceBuffer buffer_;  // when the state owns its memory without VMM
+  std::unique_ptr<VmmBacking> vmm_;  // when backed by CUDA VMM lazy mapping
+  std::vector<PositionRegion> pos_regions_;
   unsigned char* base_ = nullptr;
   std::size_t bytes_ = 0;
+  std::size_t mapped_bytes_ = 0;
   std::vector<kernels::GdnStatePool> gdn_pools_;
   std::vector<kernels::GdnRecords> gdn_records_;
   kernels::GdnStepControl* gdn_control_ = nullptr;
