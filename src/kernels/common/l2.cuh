@@ -71,6 +71,36 @@ __device__ __forceinline__ uint4 ld_stream(const void* p, std::uint64_t pol) {
   return r;
 }
 
+template <Evict E>
+__device__ __forceinline__ uint2 ld_stream_u2(const void* p, std::uint64_t pol) {
+  uint2 r;
+  if constexpr (hinted<E>) {
+    asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.v2.u32 {%0,%1}, [%2], %3;"
+                 : "=r"(r.x), "=r"(r.y)
+                 : "l"(p), "l"(pol));
+  } else {
+    asm volatile("ld.global.nc.L1::no_allocate.v2.u32 {%0,%1}, [%2];"
+                 : "=r"(r.x), "=r"(r.y)
+                 : "l"(p));
+  }
+  return r;
+}
+
+template <Evict E>
+__device__ __forceinline__ std::uint32_t ld_stream_u32(const void* p, std::uint64_t pol) {
+  std::uint32_t r;
+  if constexpr (hinted<E>) {
+    asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.u32 %0, [%1], %2;"
+                 : "=r"(r)
+                 : "l"(p), "l"(pol));
+  } else {
+    asm volatile("ld.global.nc.L1::no_allocate.u32 %0, [%1];"
+                 : "=r"(r)
+                 : "l"(p));
+  }
+  return r;
+}
+
 // 16-byte asynchronous global -> shared copy (L2 only); complete with cp.async.commit_group / wait.
 template <Evict E>
 __device__ __forceinline__ void cp_async16(void* smem, const void* gmem, std::uint64_t pol) {

@@ -16,6 +16,7 @@
 // are race-free and deterministic.
 
 #include "core/model_dims.h"
+#include "kernels/common/l2.cuh"
 #include "kernels/common/math.cuh"
 #include "kernels/common/memory.cuh"
 #include "kernels/common/pdl.cuh"
@@ -247,10 +248,11 @@ struct OutGrMix {
         };
         const std::int32_t col  = row >> 2;
         const __nv_bfloat16* xt = pdl_coherent(xn) + static_cast<std::int64_t>(token) * 4 * dims + col;
-        const float2 x0 = bf16x2_bits_to_float2(load_vec<std::uint32_t>(xt));
-        const float2 x1 = bf16x2_bits_to_float2(load_vec<std::uint32_t>(xt + dims));
-        const float2 x2 = bf16x2_bits_to_float2(load_vec<std::uint32_t>(xt + 2 * dims));
-        const float2 x3 = bf16x2_bits_to_float2(load_vec<std::uint32_t>(xt + 3 * dims));
+        const std::uint64_t pol = l2::policy<l2::Evict::first>();
+        const float2 x0 = bf16x2_bits_to_float2(l2::ld_stream_u32<l2::Evict::first>(xt, pol));
+        const float2 x1 = bf16x2_bits_to_float2(l2::ld_stream_u32<l2::Evict::first>(xt + dims, pol));
+        const float2 x2 = bf16x2_bits_to_float2(l2::ld_stream_u32<l2::Evict::first>(xt + 2 * dims, pol));
+        const float2 x3 = bf16x2_bits_to_float2(l2::ld_stream_u32<l2::Evict::first>(xt + 3 * dims, pol));
         float s0 = sig_fast(v[0]) * x0.x;
         s0       = fmaf(sig_fast(v[1]), x1.x, s0);
         s0       = fmaf(sig_fast(v[2]), x2.x, s0);

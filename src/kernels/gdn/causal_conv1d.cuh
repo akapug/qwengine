@@ -8,6 +8,7 @@
 
 #pragma once
 
+#include "kernels/common/l2.cuh"
 #include "kernels/common/math.cuh"
 #include "kernels/common/pdl.cuh"
 #include "kernels/gdn/gdn.h"
@@ -258,11 +259,13 @@ __global__ void __launch_bounds__(256)
     };
     auto lo_bf = [](std::uint32_t u) { return __ushort_as_bfloat16(static_cast<std::uint16_t>(u)); };
     auto hi_bf = [](std::uint32_t u) { return __ushort_as_bfloat16(static_cast<std::uint16_t>(u >> 16)); };
+    const std::uint64_t pol_first = l2::policy<l2::Evict::first>();
     uint2 s0 = load4(t0 - 3);
     uint2 s1 = load4(t0 - 2);
     uint2 s2 = load4(t0 - 1);
     for (std::int32_t t = t0; t < t_end; ++t) {
-        const uint2 x3 = load_vec<uint2>(x + static_cast<std::int64_t>(t) * kXLd + c0);
+        const uint2 x3 = l2::ld_stream_u2<l2::Evict::first>(
+            x + static_cast<std::int64_t>(t) * kXLd + c0, pol_first);
         const float r0 = conv4_silu(w0, lo_bf(s0.x), lo_bf(s1.x), lo_bf(s2.x), lo_bf(x3.x));
         const float r1 = conv4_silu(w1, hi_bf(s0.x), hi_bf(s1.x), hi_bf(s2.x), hi_bf(x3.x));
         const float r2 = conv4_silu(w2, lo_bf(s0.y), lo_bf(s1.y), lo_bf(s2.y), lo_bf(x3.y));

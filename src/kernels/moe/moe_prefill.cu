@@ -969,8 +969,11 @@ __global__ __launch_bounds__(256) void quantize_act_nvfp4_2term_k512_kernel(
     if (row >= rows) return;
     const auto* in = reinterpret_cast<const uint4*>(
         src + static_cast<std::size_t>(row) * kInter + lane * 16);
-    const uint4 q0 = in[0];
-    const uint4 q1 = in[1];
+    const std::uint64_t pol_first = l2::policy<l2::Evict::first>();
+    const uint4 q0 = l2::ld_stream<l2::Evict::first>(in, pol_first);
+    const uint4 q1 = l2::ld_stream<l2::Evict::first>(in + 1, pol_first);
+    __syncwarp();
+    if ((lane & 3) == 0) l2::discard_line(in);
     const std::uint32_t words[8] = {q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w};
     float v[16];
     float bmax = 0.0f;
@@ -1304,8 +1307,10 @@ prefill_combine_gr_kernel(const uint4* __restrict__ down, const float* __restric
     float acc[8]  = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 #pragma unroll
     for (int k = 0; k < kTopK; ++k) {
-        const uint4 d  = l2::ld_stream<l2::Evict::first>(
-            down + (static_cast<std::size_t>(t) * kTopK + k) * (kHidden / 8) + tid, pol_first);
+        const uint4* dp = down + (static_cast<std::size_t>(t) * kTopK + k) * (kHidden / 8) + tid;
+        const uint4 d   = l2::ld_stream<l2::Evict::first>(dp, pol_first);
+        __syncwarp();
+        if ((tid & 7) == 0) l2::discard_line(dp);
         const float wk = wts[static_cast<std::size_t>(t) * kTopK + k];
         acc[0] = fmaf(bf_lo(d.x), wk, acc[0]);
         acc[1] = fmaf(bf_hi(d.x), wk, acc[1]);
