@@ -382,26 +382,31 @@ __device__ __forceinline__ void load_chunk(const KvPlanes& cache, int kv_head, c
 }
 
 
-// Single-operand K8V8 gather into sKV (reuses 16 registers and 16.9 KiB SMEM across K and V).
-template <bool IsK>
-__device__ __forceinline__ void load_k8v8_half(const KvPlanes& cache, int kv_head, const int* pos,
-                                               __half* dst_smem, float* scale_smem, int thread) {
+// Fused K8V8 K-load + V-prefetch: computes paged KV address once per key/part, issues both K and
+// V 16B loads before K->FP16 unpack so V DRAM latency hides behind K unpack, barrier, and QK^T.
+__device__ __forceinline__ void load_k8v8_k_and_prefetch_v(
+    const KvPlanes& cache, int kv_head, const int* pos, __half* sk_smem, float* kscale_smem,
+    float* vscale_smem, int4 (&v_codes)[kChunkKeys * (kD / 16) / kThreads], int thread) {
     constexpr int kParts = kD / 16;                         // 16 codes per part
     constexpr int kLoads = kChunkKeys * kParts / kThreads;  // 4 per thread
-    const auto* codes_plane  = static_cast<const std::uint8_t*>(IsK ? cache.k : cache.v);
-    const auto* scales_plane = static_cast<const __half*>(IsK ? cache.k_scale : cache.v_scale);
+    const auto* k_plane  = static_cast<const std::uint8_t*>(cache.k);
+    const auto* v_plane  = static_cast<const std::uint8_t*>(cache.v);
+    const auto* ks_plane = static_cast<const __half*>(cache.k_scale);
+    const auto* vs_plane = static_cast<const __half*>(cache.v_scale);
     if (thread < kChunkKeys) {
         const int p = pos[thread];
         if (p >= 0) {
-            const int page = paged_kv_physical_page(p);
-            const int off  = p & kPagedKVPageMask;
-            scale_smem[thread] =
-                __half2float(scales_plane[kv_cache_fp8_scale_index<Geometry>(page, kv_head, off)]);
+            const int page        = paged_kv_physical_page(p);
+            const int off         = p & kPagedKVPageMask;
+            const std::int64_t si = kv_cache_fp8_scale_index<Geometry>(page, kv_head, off);
+            kscale_smem[thread]   = __half2float(ks_plane[si]);
+            vscale_smem[thread]   = __half2float(vs_plane[si]);
         } else {
-            scale_smem[thread] = 0.0f;
+            kscale_smem[thread] = 0.0f;
+            vscale_smem[thread] = 0.0f;
         }
     }
-    int4 codes[kLoads];
+    int4 k_codes[kLoads];
 #pragma unroll
     for (int j = 0; j < kLoads; ++j) {
         const int idx  = thread + j * kThreads;
@@ -409,12 +414,14 @@ __device__ __forceinline__ void load_k8v8_half(const KvPlanes& cache, int kv_hea
         const int part = idx % kParts;
         const int p    = pos[key];
         if (p >= 0) {
-            const int page = paged_kv_physical_page(p);
-            const int off  = p & kPagedKVPageMask;
-            codes[j] = load_vec<int4>(
-                codes_plane + kv_cache_fp8_code_index<Geometry>(page, kv_head, part * 16, off));
+            const int page          = paged_kv_physical_page(p);
+            const int off           = p & kPagedKVPageMask;
+            const std::int64_t coff = kv_cache_fp8_code_index<Geometry>(page, kv_head, part * 16, off);
+            k_codes[j]              = load_vec<int4>(k_plane + coff);
+            v_codes[j]              = load_vec<int4>(v_plane + coff);
         } else {
-            codes[j] = make_int4(0, 0, 0, 0);
+            k_codes[j] = make_int4(0, 0, 0, 0);
+            v_codes[j] = make_int4(0, 0, 0, 0);
         }
     }
 #pragma unroll
@@ -422,58 +429,18 @@ __device__ __forceinline__ void load_k8v8_half(const KvPlanes& cache, int kv_hea
         const int idx  = thread + j * kThreads;
         const int key  = idx / kParts;
         const int part = idx % kParts;
-        const auto* c2 = reinterpret_cast<const std::uint16_t*>(&codes[j]);
+        const auto* c2 = reinterpret_cast<const std::uint16_t*>(&k_codes[j]);
         unsigned h[8];
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
             const __half2 value = kv_cache_fp8_code2_to_half2(c2[i]);
             h[i]                = load_vec<unsigned>(&value);
         }
-        __half* dst = dst_smem + key * kStride + part * 16;
+        __half* dst = sk_smem + key * kStride + part * 16;
         store_vec(dst, make_uint4(h[0], h[1], h[2], h[3]));
         store_vec(dst + 8, make_uint4(h[4], h[5], h[6], h[7]));
     }
     __syncthreads();
-}
-
-__device__ __forceinline__ void fetch_k8v8_v_scales(const KvPlanes& cache, int kv_head,
-                                                    const int* pos, float* scale_smem, int thread) {
-    const auto* scales_plane = static_cast<const __half*>(cache.v_scale);
-    if (thread < kChunkKeys) {
-        const int p = pos[thread];
-        if (p >= 0) {
-            const int page = paged_kv_physical_page(p);
-            const int off  = p & kPagedKVPageMask;
-            scale_smem[thread] =
-                __half2float(scales_plane[kv_cache_fp8_scale_index<Geometry>(page, kv_head, off)]);
-        } else {
-            scale_smem[thread] = 0.0f;
-        }
-    }
-}
-
-__device__ __forceinline__ void fetch_k8v8_v_codes(const KvPlanes& cache, int kv_head,
-                                                   const int* pos,
-                                                   int4 (&codes)[kChunkKeys * (kD / 16) / kThreads],
-                                                   int thread) {
-    constexpr int kParts = kD / 16;
-    constexpr int kLoads = kChunkKeys * kParts / kThreads;
-    const auto* codes_plane = static_cast<const std::uint8_t*>(cache.v);
-#pragma unroll
-    for (int j = 0; j < kLoads; ++j) {
-        const int idx  = thread + j * kThreads;
-        const int key  = idx / kParts;
-        const int part = idx % kParts;
-        const int p    = pos[key];
-        if (p >= 0) {
-            const int page = paged_kv_physical_page(p);
-            const int off  = p & kPagedKVPageMask;
-            codes[j] = load_vec<int4>(
-                codes_plane + kv_cache_fp8_code_index<Geometry>(page, kv_head, part * 16, off));
-        } else {
-            codes[j] = make_int4(0, 0, 0, 0);
-        }
-    }
 }
 
 __device__ __forceinline__ void unpack_k8v8_codes(const int4 (&codes)[kChunkKeys * (kD / 16) / kThreads],
@@ -633,10 +600,14 @@ __global__ __launch_bounds__(kThreads, 2) void qsa_attention_kernel(
     for (int chunk = chunk_begin; chunk < chunk_end; ++chunk) {
         const int key_base = chunk * kChunkKeys;
         const int valid    = min(kChunkKeys, list.keys - key_base);
-        __syncthreads();  // previous chunk's PV reads of sv/sp are done
         if (thread < kChunkKeys) spos[thread] = thread < valid ? list.position(sel, key_base + thread) : -1;
-        __syncthreads();
-        load_chunk<Format>(cache, kv_head, spos, sk, sv, skscale, svscale, thread);
+        __syncthreads();  // spos visible AND previous chunk's PV reads of sv/sp are done
+        int4 v_codes[kChunkKeys * (kD / 16) / kThreads];
+        if constexpr (Format == QsaKvFormat::K8V8) {
+            load_k8v8_k_and_prefetch_v(cache, kv_head, spos, sk, skscale, svscale, v_codes, thread);
+        } else {
+            load_chunk<Format>(cache, kv_head, spos, sk, sv, skscale, svscale, thread);
+        }
 
         // S = Q K^T for this warp's 8 keys (one n-tile; one x4 ldmatrix covers two k-steps).
         {
@@ -679,6 +650,10 @@ __global__ __launch_bounds__(kThreads, 2) void qsa_attention_kernel(
             }
         }
         __syncthreads();
+
+        if constexpr (Format == QsaKvFormat::K8V8) {
+            unpack_k8v8_codes(v_codes, sv, thread);
+        }
 
         // Online softmax over the chunk: 8 threads per row, 4 keys each. Warps with srow >= kGroup
         // are padded zero rows and skip all softmax/exp2f/pack work uniformly (no warp divergence).
@@ -853,11 +828,12 @@ struct PairSharedLayout {
     static constexpr int kscale = l + kPairRows * 4;                 // +64
     static constexpr int vscale = kscale + kChunkKeys * 4;           // +128
     static constexpr int u_cur  = vscale + kChunkKeys * 4;           // +128
-    static constexpr int state  = u_cur + 4;                         // [i0, i1, count, b0_base]
-    static constexpr int sel0   = ((state + 24) + 15) & ~15;         // 32-block cache
-    static constexpr int sel1   = sel0 + 32 * 4;                     // 32-block cache
-    static constexpr int qscale = sel1 + 32 * 4;                     // per-row Holder L1 scale for QK f16acc
-    static constexpr int bytes_k8v8 = ((qscale + kPairRows * 4) + 15) & ~15;  // ~29968 B (3 CTAs/SM!)
+    static constexpr int state  = u_cur + 4;                         // [i0, i1, count, b0_base, b1_base]
+    static constexpr int kSelCache = 128;                            // 128-block cache (4 refills per 512 blocks)
+    static constexpr int sel0   = ((state + 24) + 15) & ~15;
+    static constexpr int sel1   = sel0 + kSelCache * 4;
+    static constexpr int qscale = sel1 + kSelCache * 4;              // per-row Holder L1 scale for QK f16acc
+    static constexpr int bytes_k8v8 = ((qscale + kPairRows * 4) + 15) & ~15;  // ~30736 B (3 CTAs/SM!)
     static constexpr int bytes      = bytes_k8v8 + kChunkKeys * kStride * 2;
 };
 static_assert(PairSharedLayout::kPairRows * kOStride * 4 <= kChunkKeys * kStride * 2,
@@ -944,8 +920,8 @@ __global__ __launch_bounds__(kThreads, Format == QsaKvFormat::K8V8 ? 3 : 2) void
         sstate[0] = 0;
         sstate[1] = 0;
         sstate[2] = 0;
-        sstate[3] = -32;
-        sstate[4] = -32;
+        sstate[3] = -PairSharedLayout::kSelCache;
+        sstate[4] = -PairSharedLayout::kSelCache;
     }
     __syncthreads();
 
@@ -957,8 +933,11 @@ __global__ __launch_bounds__(kThreads, Format == QsaKvFormat::K8V8 ? 3 : 2) void
     float u_run    = 1.0f;
     const int dense_total = both_dense ? (max(p0, p1) + 1) : 0;
 
+    const bool both_sparse = !list0.dense && has_t1 && !list1.dense;
+    const int nb0_sel      = list0.selected_keys >> 2;
+    const int nb1_sel      = has_t1 ? (list1.selected_keys >> 2) : 0;
+
     for (int dense_base = 0;; dense_base += kChunkKeys) {
-        __syncthreads();
         if (both_dense) {
             if (dense_base >= dense_total) break;
             if (thread < kChunkKeys) {
@@ -976,16 +955,16 @@ __global__ __launch_bounds__(kThreads, Format == QsaKvFormat::K8V8 ? 3 : 2) void
             {
                 const int cur_b0 = sstate[0] >> 2;
                 const int cur_b1 = sstate[1] >> 2;
-                const bool need0 = !list0.dense && sstate[0] < list0.selected_keys && (cur_b0 - sstate[3] > 24);
-                const bool need1 = has_t1 && !list1.dense && sstate[1] < list1.selected_keys && (cur_b1 - sstate[4] > 24);
-                if (need0 && thread < 32) {
+                constexpr int kRefillThresh = PairSharedLayout::kSelCache - 8;
+                const bool need0 = !list0.dense && sstate[0] < list0.selected_keys && (cur_b0 - sstate[3] > kRefillThresh);
+                const bool need1 = has_t1 && !list1.dense && sstate[1] < list1.selected_keys && (cur_b1 - sstate[4] > kRefillThresh);
+                if (need0) {
                     const int bi = cur_b0 + thread;
-                    ssel0[thread] = (bi * qsa::kBlock < list0.selected_keys) ? sel0[bi] : INT_MAX;
+                    ssel0[thread] = (bi < nb0_sel) ? sel0[bi] : INT_MAX;
                 }
-                if (need1 && thread >= 32 && thread < 64) {
-                    const int lane1 = thread - 32;
-                    const int bi = cur_b1 + lane1;
-                    ssel1[lane1] = (bi * qsa::kBlock < list1.selected_keys) ? sel1[bi] : INT_MAX;
+                if (need1) {
+                    const int bi = cur_b1 + thread;
+                    ssel1[thread] = (bi < nb1_sel) ? sel1[bi] : INT_MAX;
                 }
                 if (need0 || need1) {
                     __syncthreads();
@@ -1000,61 +979,82 @@ __global__ __launch_bounds__(kThreads, Format == QsaKvFormat::K8V8 ? 3 : 2) void
                 int i1 = sstate[1];
                 const int base0 = sstate[3];
                 const int base1 = sstate[4];
-                auto pos0 = [&](int i) {
-                    if (!list0.dense && i < list0.selected_keys) {
-                        const int bi = i >> 2;
-                        const int blk = (bi - base0 < 32) ? ssel0[bi - base0] : sel0[bi];
-                        return blk * qsa::kBlock + (i & 3);
+                int n = 0;
+                // Fast path (99% of sparse chunks): both queries are on aligned 4-token blocks.
+                if (both_sparse && ((i0 | i1) & 3) == 0) {
+                    int b0 = i0 >> 2;
+                    int b1 = i1 >> 2;
+                    while (n < kChunkKeys && b0 < nb0_sel && b1 < nb1_sel) {
+                        const int v0 = ssel0[b0 - base0];
+                        const int v1 = ssel1[b1 - base1];
+                        int bm, mk;
+                        if (v0 < v1) { bm = v0; mk = 1; ++b0; }
+                        else if (v1 < v0) { bm = v1; mk = 2; ++b1; }
+                        else { bm = v0; mk = 3; ++b0; ++b1; }
+                        const int p = bm * qsa::kBlock;
+                        store_vec(spos + n, make_int4(p, p + 1, p + 2, p + 3));
+                        store_vec(smask + n, make_int4(mk, mk, mk, mk));
+                        n += 4;
                     }
-                    return list0.position(sel0, i);
-                };
-                auto pos1 = [&](int i) {
-                    if (!list1.dense && i < list1.selected_keys) {
-                        const int bi = i >> 2;
-                        const int blk = (bi - base1 < 32) ? ssel1[bi - base1] : sel1[bi];
-                        return blk * qsa::kBlock + (i & 3);
+                    i0 = b0 << 2;
+                    i1 = b1 << 2;
+                }
+                if (n < kChunkKeys) {
+                    auto pos0 = [&](int i) {
+                        if (!list0.dense && i < list0.selected_keys) {
+                            const int bi = i >> 2;
+                            const int blk = (bi - base0 < PairSharedLayout::kSelCache) ? ssel0[bi - base0] : sel0[bi];
+                            return blk * qsa::kBlock + (i & 3);
+                        }
+                        return list0.position(sel0, i);
+                    };
+                    auto pos1 = [&](int i) {
+                        if (!list1.dense && i < list1.selected_keys) {
+                            const int bi = i >> 2;
+                            const int blk = (bi - base1 < PairSharedLayout::kSelCache) ? ssel1[bi - base1] : sel1[bi];
+                            return blk * qsa::kBlock + (i & 3);
+                        }
+                        return list1.position(sel1, i);
+                    };
+                    while (n + qsa::kBlock <= kChunkKeys &&
+                           ((!list0.dense && i0 < list0.selected_keys) ||
+                            (has_t1 && !list1.dense && i1 < list1.selected_keys))) {
+                        const int k0 = i0 < list0.keys ? pos0(i0) : INT_MAX;
+                        const int k1 = (has_t1 && i1 < list1.keys) ? pos1(i1) : INT_MAX;
+                        const bool blk0 = !list0.dense && i0 < list0.selected_keys && ((i0 & 3) == 0);
+                        const bool blk1 = has_t1 && !list1.dense && i1 < list1.selected_keys && ((i1 & 3) == 0);
+                        if (k0 < k1 && blk0 && (k0 + 3 < k1)) {
+                            store_vec(spos + n, make_int4(k0, k0 + 1, k0 + 2, k0 + 3));
+                            store_vec(smask + n, make_int4(1, 1, 1, 1));
+                            i0 += 4; n += 4;
+                        } else if (k1 < k0 && blk1 && (k1 + 3 < k0)) {
+                            store_vec(spos + n, make_int4(k1, k1 + 1, k1 + 2, k1 + 3));
+                            store_vec(smask + n, make_int4(2, 2, 2, 2));
+                            i1 += 4; n += 4;
+                        } else if (k0 == k1 && blk0 && blk1) {
+                            store_vec(spos + n, make_int4(k0, k0 + 1, k0 + 2, k0 + 3));
+                            store_vec(smask + n, make_int4(3, 3, 3, 3));
+                            i0 += 4; i1 += 4; n += 4;
+                        } else {
+                            const int km = k0 < k1 ? k0 : k1;
+                            int mk = 0;
+                            if (k0 == km) { mk |= 1; ++i0; }
+                            if (k1 == km) { mk |= 2; ++i1; }
+                            spos[n] = km; smask[n] = mk; ++n;
+                        }
                     }
-                    return list1.position(sel1, i);
-                };
-                int n  = 0;
-                while (n + qsa::kBlock <= kChunkKeys &&
-                       ((!list0.dense && i0 < list0.selected_keys) ||
-                        (has_t1 && !list1.dense && i1 < list1.selected_keys))) {
-                    const int k0 = i0 < list0.keys ? pos0(i0) : INT_MAX;
-                    const int k1 = (has_t1 && i1 < list1.keys) ? pos1(i1) : INT_MAX;
-                    const bool blk0 = !list0.dense && i0 < list0.selected_keys && ((i0 & 3) == 0);
-                    const bool blk1 = has_t1 && !list1.dense && i1 < list1.selected_keys && ((i1 & 3) == 0);
-                    if (k0 < k1 && blk0 && (k0 + 3 < k1)) {
-#pragma unroll
-                        for (int j = 0; j < 4; ++j) { spos[n + j] = k0 + j; smask[n + j] = 1; }
-                        i0 += 4; n += 4;
-                    } else if (k1 < k0 && blk1 && (k1 + 3 < k0)) {
-#pragma unroll
-                        for (int j = 0; j < 4; ++j) { spos[n + j] = k1 + j; smask[n + j] = 2; }
-                        i1 += 4; n += 4;
-                    } else if (k0 == k1 && blk0 && blk1) {
-#pragma unroll
-                        for (int j = 0; j < 4; ++j) { spos[n + j] = k0 + j; smask[n + j] = 3; }
-                        i0 += 4; i1 += 4; n += 4;
-                    } else {
+                    while (n < kChunkKeys) {
+                        const int k0 = i0 < list0.keys ? pos0(i0) : INT_MAX;
+                        const int k1 = (has_t1 && i1 < list1.keys) ? pos1(i1) : INT_MAX;
+                        if (k0 == INT_MAX && k1 == INT_MAX) break;
                         const int km = k0 < k1 ? k0 : k1;
                         int mk = 0;
                         if (k0 == km) { mk |= 1; ++i0; }
                         if (k1 == km) { mk |= 2; ++i1; }
                         spos[n] = km; smask[n] = mk; ++n;
                     }
+                    for (int j = n; j < kChunkKeys; ++j) { spos[j] = -1; smask[j] = 0; }
                 }
-                while (n < kChunkKeys) {
-                    const int k0 = i0 < list0.keys ? pos0(i0) : INT_MAX;
-                    const int k1 = (has_t1 && i1 < list1.keys) ? pos1(i1) : INT_MAX;
-                    if (k0 == INT_MAX && k1 == INT_MAX) break;
-                    const int km = k0 < k1 ? k0 : k1;
-                    int mk = 0;
-                    if (k0 == km) { mk |= 1; ++i0; }
-                    if (k1 == km) { mk |= 2; ++i1; }
-                    spos[n] = km; smask[n] = mk; ++n;
-                }
-                for (int j = n; j < kChunkKeys; ++j) { spos[j] = -1; smask[j] = 0; }
                 sstate[0] = i0;
                 sstate[1] = i1;
                 sstate[2] = n;
@@ -1064,11 +1064,7 @@ __global__ __launch_bounds__(kThreads, Format == QsaKvFormat::K8V8 ? 3 : 2) void
         }
         int4 v_codes[kChunkKeys * (kD / 16) / kThreads];
         if constexpr (Format == QsaKvFormat::K8V8) {
-            // Prefetch V scales into svscale alongside K so softmax can run in parallel with V unpack.
-            fetch_k8v8_v_scales(cache, kv_head, spos, svscale, thread);
-            load_k8v8_half<true>(cache, kv_head, spos, sk, skscale, thread);
-            // Issue V global loads ahead of QK^T so DRAM latency hides behind Tensor Core MMA.
-            fetch_k8v8_v_codes(cache, kv_head, spos, v_codes, thread);
+            load_k8v8_k_and_prefetch_v(cache, kv_head, spos, sk, skscale, svscale, v_codes, thread);
         } else {
             load_chunk<Format>(cache, kv_head, spos, sk, sv, skscale, svscale, thread);
         }
