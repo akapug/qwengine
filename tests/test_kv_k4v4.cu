@@ -145,15 +145,14 @@ void run_case(int ctx_len, int T, bool sparse) {
     CUDA_CHECK(cudaFree(d_cnt));
 }
 
-void test_fused_append_parity(QsaKvFormat fmt, const char* name) {
+void test_fused_append_parity(QsaKvFormat fmt, const char* name, int kT) {
     constexpr int kQHeads  = 16;
     constexpr int kKvHeads = 2;
     constexpr int kD       = 256;
     constexpr int kQkvCols = 9216;
     constexpr int kCap     = 256;
-    constexpr int kT       = 8;
 
-    std::mt19937 rng(42 + int(fmt));
+    std::mt19937 rng(42 + int(fmt) + kT * 17);
     std::normal_distribution<float> dist(0.0f, 1.0f);
     std::vector<__nv_bfloat16> h_qkv(std::size_t(kT) * kQkvCols);
     for (auto& x : h_qkv) x = __float2bfloat16_rn(dist(rng));
@@ -206,10 +205,10 @@ void test_fused_append_parity(QsaKvFormat fmt, const char* name) {
     CUDA_CHECK(cudaMemcpy(hq_fused.data(), d_q_fused, hq_fused.size() * 2, cudaMemcpyDeviceToHost));
 
     if (hb_ref != hb_fused || hq_ref != hq_fused) {
-        std::cerr << "FAIL: fused qsa_qk_norm_rope_kv_append mismatch for " << name << "\n";
+        std::cerr << "FAIL: fused qsa_qk_norm_rope_kv_append mismatch for " << name << " T=" << kT << "\n";
         std::exit(1);
     }
-    std::cout << "PASS fused qsa_qk_norm_rope_kv_append (" << name << "): BIT-EXACT\n";
+    std::cout << "PASS fused qsa_qk_norm_rope_kv_append (" << name << ", T=" << kT << "): BIT-EXACT\n";
 
     CUDA_CHECK(cudaFree(d_ref));
     CUDA_CHECK(cudaFree(d_fused));
@@ -294,10 +293,12 @@ int main() {
     run_case(2560, 1, true);
     run_case(2560, 6, true);
     run_case(2560, 32, true);
-    test_fused_append_parity(QsaKvFormat::K8V8, "K8V8");
-    test_fused_append_parity(QsaKvFormat::K8V4, "K8V4");
-    test_fused_append_parity(QsaKvFormat::K4V4, "K4V4");
-    test_fused_append_parity(QsaKvFormat::BF16, "BF16");
+    for (int t : {8, 73}) {
+        test_fused_append_parity(QsaKvFormat::K8V8, "K8V8", t);
+        test_fused_append_parity(QsaKvFormat::K8V4, "K8V4", t);
+        test_fused_append_parity(QsaKvFormat::K4V4, "K4V4", t);
+        test_fused_append_parity(QsaKvFormat::BF16, "BF16", t);
+    }
     test_state_vmm_demand_paging();
     std::cout << "ALL K4V4 TESTS PASSED\n";
     return 0;
