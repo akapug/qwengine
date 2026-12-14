@@ -170,7 +170,7 @@ void dflash_select_candidates(const float* topk_vals, const std::int32_t* topk_i
                               cudaStream_t stream, std::int32_t slot_base = 0);
 
 // On-the-fly BF16 -> per-row-scale2 NVFP4 (E2M1 + block-16 E4M3 scales) quantization for
-// DFlash2 drafter MLP weights. When `interleave_half` is true, output rows 2*j and 2*j+1 pack
+// DFlash2 drafter weights. When `interleave_half` is true, output rows 2*j and 2*j+1 pack
 // src[j] (gate) and src[n/2 + j] (up) for fused SwiGLU.
 void dflash_quantize_bf16_to_nvfp4(const __nv_bfloat16* src, std::int32_t n, std::int32_t k,
                                    bool interleave_half, std::uint8_t* codes,
@@ -184,5 +184,10 @@ void dflash_mlp_nvfp4(const __nv_bfloat16* x, const std::uint8_t* gu_codes,
                       const std::uint8_t* dn_codes, const std::uint8_t* dn_scales,
                       const float* dn_s2, __nv_bfloat16* mid_h, __nv_bfloat16* out,
                       cudaStream_t stream);
+
+// Register-direct NVFP4 B=8 DFlash2 linear [8, 2048] -> [8, n] BF16 (e.g. o_proj [2048, 2048]).
+void dflash_linear_nvfp4_b8(const __nv_bfloat16* x, const std::uint8_t* codes,
+                            const std::uint8_t* scales, const float* row_scale2, std::int32_t n,
+                            __nv_bfloat16* out, cudaStream_t stream);
 
 }  // namespace qwengine::kernels

@@ -1497,8 +1497,8 @@ __global__ __launch_bounds__(WARPS * 32, 6) void dflash_nvfp4_b8_kernel(
             out[static_cast<std::size_t>(tok1) * out_n + col1] = swiglu(s[3], u3);
         }
     } else {
-        const int tok0                                = 2 * t;
-        const int tok1                                = tok0 + 1;
+        const int tok0                                     = 2 * t;
+        const int tok1                                     = tok0 + 1;
         out[static_cast<std::size_t>(tok0) * N + row0]     = __float2bfloat16_rn(s[0]);
         out[static_cast<std::size_t>(tok1) * N + row0]     = __float2bfloat16_rn(s[1]);
         out[static_cast<std::size_t>(tok0) * N + row0 + 8] = __float2bfloat16_rn(s[2]);
@@ -1537,6 +1537,17 @@ void dflash_mlp_nvfp4(const __nv_bfloat16* x, const std::uint8_t* gu_codes,
     CUDA_CHECK(cudaGetLastError());
     dflash_nvfp4_b8_kernel<I, 4, false><<<dim3(unsigned(H / 16)), 128, 0, stream>>>(
         mid_h, dn_codes, dn_scales, dn_s2, H, out);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void dflash_linear_nvfp4_b8(const __nv_bfloat16* x, const std::uint8_t* codes,
+                            const std::uint8_t* scales, const float* row_scale2, std::int32_t n,
+                            __nv_bfloat16* out, cudaStream_t stream) {
+    if (n <= 0 || (n % 16) != 0) {
+        throw std::invalid_argument("dflash_linear_nvfp4_b8: n must be a positive multiple of 16");
+    }
+    dflash_nvfp4_b8_kernel<kDflashHidden, 4, false><<<dim3(unsigned(n / 16)), 128, 0, stream>>>(
+        x, codes, scales, row_scale2, n, out);
     CUDA_CHECK(cudaGetLastError());
 }
 

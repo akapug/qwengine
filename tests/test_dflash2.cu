@@ -619,6 +619,60 @@ void test_dflash_mlp_nvfp4() {
     std::printf("PASS dflash_mlp_nvfp4 (B=8 gate_up+swiglu+down rel_rmse=%.5f < 0.22)\n", rel_rmse);
 }
 
+void test_dflash_linear_nvfp4_b8() {
+    constexpr int B = kDflashBlockSize;
+    constexpr int H = kDflashHidden;
+    std::mt19937 rng(4242);
+    std::normal_distribution<float> xdist(0.0f, 0.8f);
+    std::normal_distribution<float> wdist(0.0f, 0.05f);
+
+    std::vector<__nv_bfloat16> h_x(B * H), h_w(std::size_t(H) * H);
+    for (auto& v : h_x) v = to_bf16(xdist(rng));
+    for (auto& v : h_w) v = to_bf16(wdist(rng));
+
+    DeviceBuffer d_x(h_x.size() * 2), d_w(h_w.size() * 2);
+    DeviceBuffer d_fp8(std::size_t(H) * H), d_fp8_s(std::size_t(H) * 2);
+    DeviceBuffer d_c(std::size_t(H) * (H / 2)), d_s(std::size_t(H) * (H / 16)),
+        d_s2(std::size_t(H) * 4);
+    DeviceBuffer d_o8(B * H * 2), d_o4(B * H * 2), d_ws(2ULL << 20);
+    CUDA_CHECK(cudaMemcpy(d_x.p, h_x.data(), d_x.bytes, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_w.p, h_w.data(), d_w.bytes, cudaMemcpyHostToDevice));
+
+    quantize_bf16_to_fp8_row(static_cast<const __nv_bfloat16*>(d_w.p), H, H,
+                             static_cast<uint8_t*>(d_fp8.p),
+                             static_cast<__nv_bfloat16*>(d_fp8_s.p), nullptr);
+    dflash_quantize_bf16_to_nvfp4(static_cast<const __nv_bfloat16*>(d_w.p), H, H, false,
+                                  static_cast<uint8_t*>(d_c.p), static_cast<uint8_t*>(d_s.p),
+                                  static_cast<float*>(d_s2.p), nullptr);
+    Fp8RowWeight w8{static_cast<const uint8_t*>(d_fp8.p),
+                    static_cast<const __nv_bfloat16*>(d_fp8_s.p), H, H};
+    linear_fp8(static_cast<const __nv_bfloat16*>(d_x.p), B, w8,
+               linear_store_bf16(static_cast<__nv_bfloat16*>(d_o8.p)), d_ws.p, d_ws.bytes,
+               nullptr);
+    dflash_linear_nvfp4_b8(static_cast<const __nv_bfloat16*>(d_x.p),
+                           static_cast<const uint8_t*>(d_c.p),
+                           static_cast<const uint8_t*>(d_s.p),
+                           static_cast<const float*>(d_s2.p), H,
+                           static_cast<__nv_bfloat16*>(d_o4.p), nullptr);
+    CUDA_CHECK(cudaDeviceSynchronize());
+
+    std::vector<__nv_bfloat16> o8(B * H), o4(B * H);
+    CUDA_CHECK(cudaMemcpy(o8.data(), d_o8.p, d_o8.bytes, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(o4.data(), d_o4.p, d_o4.bytes, cudaMemcpyDeviceToHost));
+    double err2 = 0.0, ref2 = 0.0;
+    for (std::size_t i = 0; i < o8.size(); ++i) {
+        const double a = double(to_f32(o4[i])), b = double(to_f32(o8[i]));
+        err2 += (a - b) * (a - b);
+        ref2 += b * b;
+    }
+    const double rel = std::sqrt(err2 / std::max(ref2, 1e-12));
+    if (!(rel < 0.12)) {
+        std::fprintf(stderr, "FAIL dflash_linear_nvfp4_b8 rel_rmse=%.5f\n", rel);
+        std::exit(1);
+    }
+    std::printf("PASS dflash_linear_nvfp4_b8 (B=8 [2048,2048] rel_rmse=%.5f < 0.12)\n", rel);
+}
+
 }  // namespace
 
 int main() {
@@ -629,6 +683,7 @@ int main() {
     test_supplement_merge();
     test_context_kv_write_all_exact();
     test_dflash_mlp_nvfp4();
+    test_dflash_linear_nvfp4_b8();
     std::printf("ALL DFLASH2 KERNEL UNIT TESTS PASSED\n");
     return 0;
 }

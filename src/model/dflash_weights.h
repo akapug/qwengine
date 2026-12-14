@@ -62,9 +62,10 @@ struct DFlashLayerWeights {
     DFlashConvWeights mlp_conv;
     Fp8Weight qkv_proj;      // [2560, 2048] = q [2048] | k [256] | v [256]
     Fp8Weight kv_proj;       // [512, 2048] zero-copy view into rows 2048..2559 of qkv_proj
-    Fp8Weight o_proj;        // [2048, 2048]
+    Fp8Weight o_proj;        // [2048, 2048] (null when o_proj is NVFP4)
     Fp8Weight gate_up_proj;  // [12288, 2048] = gate [6144] | up [6144] (null when MLP is NVFP4)
     Fp8Weight down_proj;     // [2048, 6144] (null when MLP is NVFP4)
+    DFlashNvfp4Weight o_nvfp4;
     DFlashNvfp4Weight gate_up_nvfp4;
     DFlashNvfp4Weight down_nvfp4;
 };

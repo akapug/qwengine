@@ -225,12 +225,13 @@ DFlashWeights DFlashWeights::load(const std::filesystem::path& dflash_dir, cudaS
         add_fp8(&L.qkv_proj, H + 2 * kernels::kDflashKvDim, H,
                 {p + "self_attn.q_proj.weight", p + "self_attn.k_proj.weight",
                  p + "self_attn.v_proj.weight"});
-        add_fp8(&L.o_proj, H, H, {p + "self_attn.o_proj.weight"});
         if (use_nvfp4_mlp) {
+            add_nvfp4(&L.o_nvfp4, H, H, false, {p + "self_attn.o_proj.weight"});
             add_nvfp4(&L.gate_up_nvfp4, 2 * I, H, true,
                       {p + "mlp.gate_proj.weight", p + "mlp.up_proj.weight"});
             add_nvfp4(&L.down_nvfp4, H, I, false, {p + "mlp.down_proj.weight"});
         } else {
+            add_fp8(&L.o_proj, H, H, {p + "self_attn.o_proj.weight"});
             add_fp8(&L.gate_up_proj, 2 * I, H,
                     {p + "mlp.gate_proj.weight", p + "mlp.up_proj.weight"});
             add_fp8(&L.down_proj, H, I, {p + "mlp.down_proj.weight"});

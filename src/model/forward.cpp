@@ -775,7 +775,12 @@ void Forward::dflash_draft_block(const int32_t* anchor_dev, const int32_t* pos0_
                                 st.dflash_v_ring(l), ws.dflash_frontier, B, cfg.sliding_window,
                                 k::kDflashRingCapacity, cfg.is_causal, ws.dflash_attn_out,
                                 ws.dflash_attn_ws, s);
-        dense(ws.dflash_attn_out, B, L.o_proj, k::linear_store_bf16(ws.dflash_sub_out), s);
+        if (!ctx_.dense_bf16 && L.o_nvfp4.codes != nullptr) {
+            k::dflash_linear_nvfp4_b8(ws.dflash_attn_out, L.o_nvfp4.codes, L.o_nvfp4.scales,
+                                      L.o_nvfp4.row_scale2, L.o_nvfp4.n, ws.dflash_sub_out, s);
+        } else {
+            dense(ws.dflash_attn_out, B, L.o_proj, k::linear_store_bf16(ws.dflash_sub_out), s);
+        }
         k::dflash_conv_finish_add_rmsnorm(ws.dflash_sub_out, ws.dflash_conv_proj,
                                           L.attention_conv.base_kernel, ws.dflash_x,
                                           L.post_attention_layernorm, B, 0, cfg.rms_norm_eps,

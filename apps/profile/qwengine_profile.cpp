@@ -287,9 +287,15 @@ void profile_step_breakdown(ModelRuntime& rt, int32_t T, int iters) {
                                             ws.dflash_attn_out, ws.dflash_attn_ws, s);
                 });
                 us["24_df_oproj_fin_x5"] += timer.measure_us(s, [&] {
-                    k::linear_fp8(ws.dflash_attn_out, B, fp8(L.o_proj),
-                                  k::linear_store_bf16(ws.dflash_sub_out), ws.linear_ws,
-                                  ws.linear_ws_bytes, s, rt.options().fp8_path);
+                    if (L.o_nvfp4.codes != nullptr) {
+                        k::dflash_linear_nvfp4_b8(ws.dflash_attn_out, L.o_nvfp4.codes,
+                                                  L.o_nvfp4.scales, L.o_nvfp4.row_scale2,
+                                                  L.o_nvfp4.n, ws.dflash_sub_out, s);
+                    } else {
+                        k::linear_fp8(ws.dflash_attn_out, B, fp8(L.o_proj),
+                                      k::linear_store_bf16(ws.dflash_sub_out), ws.linear_ws,
+                                      ws.linear_ws_bytes, s, rt.options().fp8_path);
+                    }
                     k::dflash_conv_finish_add_rmsnorm(ws.dflash_sub_out, ws.dflash_conv_proj,
                                                       L.attention_conv.base_kernel, ws.dflash_x,
                                                       L.post_attention_layernorm, B, 0,
