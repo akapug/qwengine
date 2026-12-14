@@ -195,20 +195,22 @@ __launch_bounds__(kWarps * 32) __global__
     store_vec(cache_v + dst, load_vec<int4>(v_row + lane * 8));
 }
 
-// Fused Q/K RMSNorm + RoPE + K8V8 KV-cache append: one warp (1 CTA) per unit,
-// 20 units per token = 16 Q heads + 2 K heads (norm+rope -> smem -> FP8 Hadamard append)
-// + 2 V heads (FP8 Hadamard append directly from qkv). Eliminates ws.k roundtrip & 1 launch/layer.
+// Fused Q/K RMSNorm + RoPE + paged KV-cache append for all KV formats (K8V8, K8V4, K4V4, BF16):
+// one warp (1 CTA) per unit, 20 units per token = 16 Q heads + 2 K heads (norm+rope -> smem ->
+// KV append) + 2 V heads (KV append directly from qkv). Eliminates ws.k roundtrip & 1 launch/layer.
 constexpr int kFusedUnitsPerToken = qsa::kHeads + 2 * qsa::kKvHeads;  // 20
 constexpr int kFusedHeadPairs     = qsa::kHeadDim / 2;                // 128
 constexpr int kFusedRotaryPairs   = 16;
 
-__global__ __launch_bounds__(32, 8) void qsa_qk_norm_rope_kv_append_k8v8_kernel(
+template <QsaKvFormat Fmt>
+__global__ __launch_bounds__(32, 8) void qsa_qk_norm_rope_kv_append_kernel(
     const __nv_bfloat16* __restrict__ qkv, const float* __restrict__ q_weight,
     const float* __restrict__ k_weight, const std::int32_t* __restrict__ positions,
-    __nv_bfloat162* __restrict__ q_out, std::uint8_t* __restrict__ cache_k,
-    std::uint8_t* __restrict__ cache_v, __half* __restrict__ scale_k,
-    __half* __restrict__ scale_v) {
+    __nv_bfloat162* __restrict__ q_out, void* __restrict__ cache_k, void* __restrict__ cache_v,
+    void* __restrict__ scale_k, void* __restrict__ scale_v) {
     __shared__ __nv_bfloat162 s_k[kFusedHeadPairs];
+    constexpr bool kNeedsNvfp4Scratch = (Fmt == QsaKvFormat::K8V4 || Fmt == QsaKvFormat::K4V4);
+    __shared__ float s_nvfp4[kNeedsNvfp4Scratch ? qsa::kHeadDim : 1];
     pdl_trigger();
     const int lane  = static_cast<int>(threadIdx.x);
     const int unit  = static_cast<int>(blockIdx.x);
@@ -216,7 +218,7 @@ __global__ __launch_bounds__(32, 8) void qsa_qk_norm_rope_kv_append_k8v8_kernel(
     const int sub   = unit - token * kFusedUnitsPerToken;
 
     if (sub >= qsa::kHeads + qsa::kKvHeads) {
-        // V head: directly quantize and store V from qkv into cache_v.
+        // V head: directly quantize/copy V from qkv into cache_v.
         const int kv_head  = sub - (qsa::kHeads + qsa::kKvHeads);
         const int position = pdl_load_settled(&positions[token]);
         const int page     = paged_kv_physical_page(position);
@@ -225,7 +227,19 @@ __global__ __launch_bounds__(32, 8) void qsa_qk_norm_rope_kv_append_k8v8_kernel(
         const __nv_bfloat16* v_row = pdl_coherent(qkv) +
                                      static_cast<std::int64_t>(token) * qsa::kQkvLd +
                                      qsa::kValueCol + kv_head * qsa::kHeadDim;
-        append_fp8_row(v_row, cache_v, scale_v, kv_head, page, offset, lane);
+        if constexpr (Fmt == QsaKvFormat::K8V8) {
+            append_fp8_row(v_row, static_cast<std::uint8_t*>(cache_v),
+                           static_cast<__half*>(scale_v), kv_head, page, offset, lane);
+        } else if constexpr (Fmt == QsaKvFormat::K8V4 || Fmt == QsaKvFormat::K4V4) {
+            append_nvfp4_row(v_row, static_cast<std::uint8_t*>(cache_v),
+                             static_cast<std::uint8_t*>(scale_v), kv_head, page, offset, lane,
+                             s_nvfp4);
+        } else {
+            const std::int64_t dst =
+                paged_kv_position_offset<qsa::kHeadDim, qsa::kKvHeads>(kv_head, position, lane * 8);
+            store_vec(static_cast<__nv_bfloat16*>(cache_v) + dst,
+                      load_vec<int4>(v_row + lane * 8));
+        }
         return;
     }
 
@@ -283,8 +297,22 @@ __global__ __launch_bounds__(32, 8) void qsa_qk_norm_rope_kv_append_k8v8_kernel(
 #pragma unroll
         for (int step = 0; step < 4; ++step) s_k[lane + step * kWarpSize] = out[step];
         __syncwarp();
-        append_fp8_row(reinterpret_cast<const __nv_bfloat16*>(s_k), cache_k, scale_k, kv_head,
-                       paged_kv_physical_page(position), position & kPagedKVPageMask, lane);
+        const auto* k_smem = reinterpret_cast<const __nv_bfloat16*>(s_k);
+        const int page     = paged_kv_physical_page(position);
+        const int offset   = position & kPagedKVPageMask;
+        if constexpr (Fmt == QsaKvFormat::K8V8 || Fmt == QsaKvFormat::K8V4) {
+            append_fp8_row(k_smem, static_cast<std::uint8_t*>(cache_k),
+                           static_cast<__half*>(scale_k), kv_head, page, offset, lane);
+        } else if constexpr (Fmt == QsaKvFormat::K4V4) {
+            append_nvfp4_row(k_smem, static_cast<std::uint8_t*>(cache_k),
+                             static_cast<std::uint8_t*>(scale_k), kv_head, page, offset, lane,
+                             s_nvfp4);
+        } else {
+            const std::int64_t dst =
+                paged_kv_position_offset<qsa::kHeadDim, qsa::kKvHeads>(kv_head, position, lane * 8);
+            store_vec(static_cast<__nv_bfloat16*>(cache_k) + dst,
+                      load_vec<int4>(k_smem + lane * 8));
+        }
     }
 }
 
@@ -376,22 +404,34 @@ void qsa_kv_append(const QsaKvCache& cache, const __nv_bfloat16* k, const __nv_b
 
 void qsa_qk_norm_rope_kv_append(const QsaKvCache& cache, const __nv_bfloat16* qkv,
                                 const float* q_norm, const float* k_norm, const int32_t* positions,
-                                int32_t tokens, __nv_bfloat16* q_out, __nv_bfloat16* k_scratch,
+                                int32_t tokens, __nv_bfloat16* q_out, __nv_bfloat16* /*k_scratch*/,
                                 cudaStream_t stream) {
     if (tokens <= 0) return;
-    if (cache.format == QsaKvFormat::K8V8) {
-        CUDA_CHECK(pdl_launch(qsa_qk_norm_rope_kv_append_k8v8_kernel,
-                              dim3(static_cast<unsigned>(tokens * kFusedUnitsPerToken)), dim3(32),
-                              0, stream, qkv, q_norm, k_norm, positions,
-                              reinterpret_cast<__nv_bfloat162*>(q_out),
-                              static_cast<std::uint8_t*>(cache.k),
-                              static_cast<std::uint8_t*>(cache.v),
-                              static_cast<__half*>(cache.k_scale),
-                              static_cast<__half*>(cache.v_scale)));
+    const dim3 grid(static_cast<unsigned>(tokens * kFusedUnitsPerToken));
+    auto* q2 = reinterpret_cast<__nv_bfloat162*>(q_out);
+    switch (cache.format) {
+    case QsaKvFormat::K8V8:
+        CUDA_CHECK(pdl_launch(qsa_qk_norm_rope_kv_append_kernel<QsaKvFormat::K8V8>, grid, dim3(32),
+                              0, stream, qkv, q_norm, k_norm, positions, q2, cache.k, cache.v,
+                              cache.k_scale, cache.v_scale));
+        return;
+    case QsaKvFormat::K8V4:
+        CUDA_CHECK(pdl_launch(qsa_qk_norm_rope_kv_append_kernel<QsaKvFormat::K8V4>, grid, dim3(32),
+                              0, stream, qkv, q_norm, k_norm, positions, q2, cache.k, cache.v,
+                              cache.k_scale, cache.v_scale));
+        return;
+    case QsaKvFormat::K4V4:
+        CUDA_CHECK(pdl_launch(qsa_qk_norm_rope_kv_append_kernel<QsaKvFormat::K4V4>, grid, dim3(32),
+                              0, stream, qkv, q_norm, k_norm, positions, q2, cache.k, cache.v,
+                              cache.k_scale, cache.v_scale));
+        return;
+    case QsaKvFormat::BF16:
+        CUDA_CHECK(pdl_launch(qsa_qk_norm_rope_kv_append_kernel<QsaKvFormat::BF16>, grid, dim3(32),
+                              0, stream, qkv, q_norm, k_norm, positions, q2, cache.k, cache.v,
+                              cache.k_scale, cache.v_scale));
         return;
     }
-    qsa_qk_norm_rope(qkv, q_norm, k_norm, positions, tokens, q_out, k_scratch, stream);
-    qsa_kv_append(cache, k_scratch, qkv + qsa::kValueCol, qsa::kQkvLd, positions, tokens, stream);
+    throw std::invalid_argument("qsa_qk_norm_rope_kv_append: unknown format");
 }
 
 }  // namespace qwengine::kernels

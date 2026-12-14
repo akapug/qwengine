@@ -132,6 +132,83 @@ void run_case(int ctx_len, int T, bool sparse) {
     CUDA_CHECK(cudaFree(d_cnt));
 }
 
+void test_fused_append_parity(QsaKvFormat fmt, const char* name) {
+    constexpr int kQHeads  = 16;
+    constexpr int kKvHeads = 2;
+    constexpr int kD       = 256;
+    constexpr int kQkvCols = 9216;
+    constexpr int kCap     = 256;
+    constexpr int kT       = 8;
+
+    std::mt19937 rng(42 + int(fmt));
+    std::normal_distribution<float> dist(0.0f, 1.0f);
+    std::vector<__nv_bfloat16> h_qkv(std::size_t(kT) * kQkvCols);
+    for (auto& x : h_qkv) x = __float2bfloat16_rn(dist(rng));
+    std::vector<float> h_qn(kD), h_kn(kD);
+    for (int i = 0; i < kD; ++i) {
+        h_qn[std::size_t(i)] = 0.8f + 0.002f * float(i);
+        h_kn[std::size_t(i)] = 1.1f - 0.001f * float(i);
+    }
+    std::vector<int32_t> h_pos(kT);
+    for (int t = 0; t < kT; ++t) h_pos[std::size_t(t)] = 117 + t;
+
+    const size_t kv_bytes = qsa_kv_layer_bytes(fmt, kCap);
+    void *d_ref = nullptr, *d_fused = nullptr;
+    __nv_bfloat16 *d_qkv = nullptr, *d_q_ref = nullptr, *d_q_fused = nullptr, *d_k_scr = nullptr;
+    float *d_qn = nullptr, *d_kn = nullptr;
+    int32_t* d_pos = nullptr;
+
+    CUDA_CHECK(cudaMalloc(&d_ref, kv_bytes));
+    CUDA_CHECK(cudaMalloc(&d_fused, kv_bytes));
+    CUDA_CHECK(cudaMemset(d_ref, 0, kv_bytes));
+    CUDA_CHECK(cudaMemset(d_fused, 0, kv_bytes));
+    CUDA_CHECK(cudaMalloc(&d_qkv, h_qkv.size() * 2));
+    CUDA_CHECK(cudaMalloc(&d_q_ref, std::size_t(kT) * kQHeads * kD * 2));
+    CUDA_CHECK(cudaMalloc(&d_q_fused, std::size_t(kT) * kQHeads * kD * 2));
+    CUDA_CHECK(cudaMalloc(&d_k_scr, std::size_t(kT) * kKvHeads * kD * 2));
+    CUDA_CHECK(cudaMalloc(&d_qn, kD * 4));
+    CUDA_CHECK(cudaMalloc(&d_kn, kD * 4));
+    CUDA_CHECK(cudaMalloc(&d_pos, kT * 4));
+
+    CUDA_CHECK(cudaMemcpy(d_qkv, h_qkv.data(), h_qkv.size() * 2, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_qn, h_qn.data(), kD * 4, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_kn, h_kn.data(), kD * 4, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_pos, h_pos.data(), kT * 4, cudaMemcpyHostToDevice));
+
+    QsaKvCache c_ref   = qsa_kv_cache_view(fmt, d_ref, kCap);
+    QsaKvCache c_fused = qsa_kv_cache_view(fmt, d_fused, kCap);
+
+    qsa_qk_norm_rope(d_qkv, d_qn, d_kn, d_pos, kT, d_q_ref, d_k_scr, nullptr);
+    qsa_kv_append(c_ref, d_k_scr, d_qkv + (kQHeads * 2 + kKvHeads) * kD, kQkvCols, d_pos, kT,
+                  nullptr);
+    qsa_qk_norm_rope_kv_append(c_fused, d_qkv, d_qn, d_kn, d_pos, kT, d_q_fused, nullptr, nullptr);
+    CUDA_CHECK(cudaDeviceSynchronize());
+
+    std::vector<uint8_t> hb_ref(kv_bytes), hb_fused(kv_bytes);
+    std::vector<uint16_t> hq_ref(std::size_t(kT) * kQHeads * kD),
+        hq_fused(std::size_t(kT) * kQHeads * kD);
+    CUDA_CHECK(cudaMemcpy(hb_ref.data(), d_ref, kv_bytes, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(hb_fused.data(), d_fused, kv_bytes, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(hq_ref.data(), d_q_ref, hq_ref.size() * 2, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(hq_fused.data(), d_q_fused, hq_fused.size() * 2, cudaMemcpyDeviceToHost));
+
+    if (hb_ref != hb_fused || hq_ref != hq_fused) {
+        std::cerr << "FAIL: fused qsa_qk_norm_rope_kv_append mismatch for " << name << "\n";
+        std::exit(1);
+    }
+    std::cout << "PASS fused qsa_qk_norm_rope_kv_append (" << name << "): BIT-EXACT\n";
+
+    CUDA_CHECK(cudaFree(d_ref));
+    CUDA_CHECK(cudaFree(d_fused));
+    CUDA_CHECK(cudaFree(d_qkv));
+    CUDA_CHECK(cudaFree(d_q_ref));
+    CUDA_CHECK(cudaFree(d_q_fused));
+    CUDA_CHECK(cudaFree(d_k_scr));
+    CUDA_CHECK(cudaFree(d_qn));
+    CUDA_CHECK(cudaFree(d_kn));
+    CUDA_CHECK(cudaFree(d_pos));
+}
+
 }  // namespace
 
 int main() {
@@ -141,6 +218,10 @@ int main() {
     run_case(2560, 1, true);
     run_case(2560, 6, true);
     run_case(2560, 32, true);
+    test_fused_append_parity(QsaKvFormat::K8V8, "K8V8");
+    test_fused_append_parity(QsaKvFormat::K8V4, "K8V4");
+    test_fused_append_parity(QsaKvFormat::K4V4, "K4V4");
+    test_fused_append_parity(QsaKvFormat::BF16, "BF16");
     std::cout << "ALL K4V4 TESTS PASSED\n";
     return 0;
 }
