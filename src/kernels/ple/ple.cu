@@ -4,9 +4,11 @@
 
 #include "core/device.h"
 #include "core/model_dims.h"
+#include "kernels/common/l2.cuh"
 #include "kernels/common/math.h"
 #include "kernels/common/nvfp4_codec.cuh"
 #include "kernels/common/pdl.cuh"
+#include "kernels/common/warp.cuh"
 
 #include <cuda_fp8.h>
 
@@ -205,6 +207,24 @@ __device__ __forceinline__ float ple_block_sum(float v, float* red) {
     return s;
 }
 
+// Bit-exact dual block sum (matches two ple_block_sum calls using warp_sum2 + 1 barrier pair).
+__device__ __forceinline__ void ple_block_sum2(float& v0, float& v1, float* red0, float* red1) {
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const float w  = warp_sum2(v0, v1, lane);
+    if (lane == 0) { red0[warp] = w; }
+    if (lane == 16) { red1[warp] = w; }
+    __syncthreads();
+    float s0 = 0.0f, s1 = 0.0f;
+#pragma unroll
+    for (int i = 0; i < kMixThreads / 32; ++i) {
+        s0 += red0[i];
+        s1 += red1[i];
+    }
+    v0 = s0;
+    v1 = s1;
+}
+
 __device__ __forceinline__ float round_bf16(float x) {
     return __bfloat162float(__float2bfloat16_rn(x));
 }
@@ -214,6 +234,7 @@ __launch_bounds__(kMixThreads) __global__
     void ple_gate_kernel(const float* X, const __nv_bfloat16* K, const __nv_bfloat16* V,
                          PleMixWeights w, __nv_bfloat16* c_record, float* gate_sig) {
     __shared__ float red[kMixThreads / 32];
+    __shared__ float red2[kMixThreads / 32];
     pdl_wait();
     pdl_trigger();
     X             = pdl_coherent(X);
@@ -238,8 +259,7 @@ __launch_bounds__(kMixThreads) __global__
         sk += kv[i] * kv[i];
         sx += xv[i] * xv[i];
     }
-    sk             = ple_block_sum(sk, red);
-    sx             = ple_block_sum(sx, red);
+    ple_block_sum2(sk, sx, red, red2);
     const float rk = 1.0f / sqrtf(sk / static_cast<float>(kHidden) + dims::kRmsEps);
     const float rx = 1.0f / sqrtf(sx / static_cast<float>(kHidden) + dims::kRmsEps);
 
@@ -276,20 +296,24 @@ __launch_bounds__(kMixThreads) __global__
     if (tid == 0) { gate_sig[t * dims::kStreams + s] = sig; }
 }
 
-inline constexpr int kConvThreads    = 256;
-inline constexpr int kChunksPerToken = kStreamHidden / 8;  // 1024
+inline constexpr int kConvThreads      = 256;
+inline constexpr int kChunksPerToken   = kStreamHidden / 8;  // 1024 (ple_fold)
+inline constexpr int kConvQuadsPerTok  = kStreamHidden / 4;  // 2048 (ple_conv: coalesced float4 X)
 
-__device__ __forceinline__ void bf16x8_to_float(const uint4& packed, float (&out)[8]) {
+__device__ __forceinline__ void bf16x4_to_float(const uint2& packed, float (&out)[4]) {
     const __nv_bfloat162* pairs = reinterpret_cast<const __nv_bfloat162*>(&packed);
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const float2 f = __bfloat1622float2(pairs[i]);
-        out[2 * i]     = f.x;
-        out[2 * i + 1] = f.y;
-    }
+    const float2 f0             = __bfloat1622float2(pairs[0]);
+    const float2 f1             = __bfloat1622float2(pairs[1]);
+    out[0]                      = f0.x;
+    out[1]                      = f0.y;
+    out[2]                      = f1.x;
+    out[3]                      = f1.y;
 }
 
-// Phase 2, one thread per (token, 8 channels): GV + silu(dilated conv over c), added to X.
+// Phase 2, one thread per (token, 4 channels): GV + silu(dilated conv over c), added to X.
+// Coalesced float4 X load/store (512 B/warp) and uint2 V/c_record loads (256 B/warp).
+// In prefill (Streaming=true), stream X and V with L2::evict_first so c_record stays hot in L2.
+template <bool Streaming>
 __launch_bounds__(kConvThreads) __global__
     void ple_conv_kernel(float* X, const __nv_bfloat16* V, const float* conv_weight,
                          const __nv_bfloat16* conv_state, const __nv_bfloat16* c_record,
@@ -300,32 +324,44 @@ __launch_bounds__(kConvThreads) __global__
     c_record = pdl_coherent(c_record);
     gate_sig = pdl_coherent(gate_sig);
     const std::int64_t idx = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (idx >= static_cast<std::int64_t>(T) * kChunksPerToken) { return; }
-    const int t     = static_cast<int>(idx / kChunksPerToken);
-    const int chunk = static_cast<int>(idx - static_cast<std::int64_t>(t) * kChunksPerToken);
-    const int ch0   = chunk * 8;
-    const int s     = ch0 / kHidden;
-    const int d0    = ch0 - s * kHidden;
+    if (idx >= static_cast<std::int64_t>(T) * kConvQuadsPerTok) { return; }
+    const int t    = static_cast<int>(idx / kConvQuadsPerTok);
+    const int quad = static_cast<int>(idx - static_cast<std::int64_t>(t) * kConvQuadsPerTok);
+    const int ch0  = quad * 4;
+    const int s    = ch0 / kHidden;
+    const int d0   = ch0 - s * kHidden;
 
     const float sig = gate_sig[t * dims::kStreams + s];
-    float v[8];
-    bf16x8_to_float(*reinterpret_cast<const uint4*>(V + static_cast<std::int64_t>(t) * kHidden + d0),
-                    v);
+    const std::uint64_t pol_first = Streaming ? l2::policy<l2::Evict::first>() : 0ull;
+    const void* v_ptr             = V + static_cast<std::int64_t>(t) * kHidden + d0;
+    const uint2 v_raw             = Streaming ? l2::ld_stream_u2<l2::Evict::first>(v_ptr, pol_first)
+                                              : *reinterpret_cast<const uint2*>(v_ptr);
+    float v[4];
+    bf16x4_to_float(v_raw, v);
 
-    float taps[dims::kPleConvTaps][8];
+    float taps[dims::kPleConvTaps][4];
 #pragma unroll
     for (int j = 0; j < dims::kPleConvTaps; ++j) {
         const int p              = t - kPleConvState + j * dims::kPleConvDilation;
         const __nv_bfloat16* src = p >= 0
                                        ? c_record + static_cast<std::int64_t>(p) * kStreamHidden
                                        : conv_state + (kPleConvState + p) * kStreamHidden;
-        bf16x8_to_float(*reinterpret_cast<const uint4*>(src + ch0), taps[j]);
+        bf16x4_to_float(*reinterpret_cast<const uint2*>(src + ch0), taps[j]);
     }
 
-    float* x         = X + static_cast<std::int64_t>(t) * kStreamHidden + ch0;
+    float* x_ptr = X + static_cast<std::int64_t>(t) * kStreamHidden + ch0;
+    float4 xv;
+    if constexpr (Streaming) {
+        const uint4 raw = l2::ld_stream<l2::Evict::first>(x_ptr, pol_first);
+        xv              = *reinterpret_cast<const float4*>(&raw);
+    } else {
+        xv = *reinterpret_cast<const float4*>(x_ptr);
+    }
+    float x[4] = {xv.x, xv.y, xv.z, xv.w};
+
     const float4* wv = reinterpret_cast<const float4*>(conv_weight) + ch0;
 #pragma unroll
-    for (int e = 0; e < 8; ++e) {
+    for (int e = 0; e < 4; ++e) {
         const float4 wt = wv[e];
         float acc       = 0.0f;
         acc             = fmaf(wt.x, taps[0][e], acc);
@@ -335,6 +371,12 @@ __launch_bounds__(kConvThreads) __global__
         const float gv  = round_bf16(sig * v[e]);
         const float act = acc / (1.0f + expf(-acc));
         x[e] += gv + act;
+    }
+    const float4 out_v = make_float4(x[0], x[1], x[2], x[3]);
+    if constexpr (Streaming) {
+        l2::st16<l2::Evict::first>(x_ptr, *reinterpret_cast<const uint4*>(&out_v), pol_first);
+    } else {
+        *reinterpret_cast<float4*>(x_ptr) = out_v;
     }
 }
 
@@ -434,11 +476,15 @@ void ple_mix(float* X, const __nv_bfloat16* K, const __nv_bfloat16* V, const Ple
     CUDA_CHECK(pdl_launch(ple_gate_kernel, dim3(dims::kStreams, static_cast<unsigned int>(T)),
                           dim3(kMixThreads), 0, stream, X, K, V, w, c_record, gate_sig));
     CUDA_CHECK(cudaGetLastError());
-    const std::int64_t items = static_cast<std::int64_t>(T) * kChunksPerToken;
-    CUDA_CHECK(pdl_launch(ple_conv_kernel,
-                          dim3(static_cast<unsigned int>(div_up<std::int64_t>(items, kConvThreads))),
-                          dim3(kConvThreads), 0, stream, X, V, w.conv_weight, conv_state, c_record,
-                          gate_sig, T));
+    const std::int64_t items = static_cast<std::int64_t>(T) * kConvQuadsPerTok;
+    const dim3 conv_grid(static_cast<unsigned int>(div_up<std::int64_t>(items, kConvThreads)));
+    if (T > 16) {
+        CUDA_CHECK(pdl_launch(ple_conv_kernel<true>, conv_grid, dim3(kConvThreads), 0, stream, X, V,
+                              w.conv_weight, conv_state, c_record, gate_sig, T));
+    } else {
+        CUDA_CHECK(pdl_launch(ple_conv_kernel<false>, conv_grid, dim3(kConvThreads), 0, stream, X, V,
+                              w.conv_weight, conv_state, c_record, gate_sig, T));
+    }
     CUDA_CHECK(cudaGetLastError());
     if (commit_state) {
         CUDA_CHECK(pdl_launch(ple_fold_kernel<false>, dim3(div_up(kChunksPerToken, kFoldThreads)),

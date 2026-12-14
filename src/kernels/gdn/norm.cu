@@ -6,6 +6,7 @@
 
 #include "core/device.h"
 #include "kernels/common/bf16_vector.cuh"
+#include "kernels/common/l2.cuh"
 #include "kernels/common/math.cuh"
 #include "kernels/common/memory.cuh"
 #include "kernels/common/pdl.cuh"
@@ -47,9 +48,18 @@ __global__ void __launch_bounds__(NormWarps * kWarpSize)
     const std::int64_t core_offset = t * gdn_dims::kValueDim + h * gdn_dims::kHeadDim + d;
     const float4 weight            = load_vec<float4>(w + d);
     pdl_wait();
-    const Bf16x4Pack c_pack = load_vec<Bf16x4Pack>(pdl_coherent(core) + core_offset);
-    const Bf16x4Pack z_pack =
-        load_vec<Bf16x4Pack>(pdl_coherent(z) + t * z_ld + h * gdn_dims::kHeadDim + d);
+    Bf16x4Pack c_pack, z_pack;
+    if constexpr (NormWarps == kPrefillNormWarps) {
+        const std::uint64_t pol = l2::policy<l2::Evict::first>();
+        const uint2 cr = l2::ld_stream_u2<l2::Evict::first>(pdl_coherent(core) + core_offset, pol);
+        const uint2 zr = l2::ld_stream_u2<l2::Evict::first>(
+            pdl_coherent(z) + t * z_ld + h * gdn_dims::kHeadDim + d, pol);
+        c_pack = *reinterpret_cast<const Bf16x4Pack*>(&cr);
+        z_pack = *reinterpret_cast<const Bf16x4Pack*>(&zr);
+    } else {
+        c_pack = load_vec<Bf16x4Pack>(pdl_coherent(core) + core_offset);
+        z_pack = load_vec<Bf16x4Pack>(pdl_coherent(z) + t * z_ld + h * gdn_dims::kHeadDim + d);
+    }
     const float2 c01 = __bfloat1622float2(c_pack.pair[0]);
     const float2 c23 = __bfloat1622float2(c_pack.pair[1]);
     const float2 z01 = __bfloat1622float2(z_pack.pair[0]);

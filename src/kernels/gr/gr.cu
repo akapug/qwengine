@@ -36,26 +36,27 @@ constexpr int kThreads = kHidden / kVector;     // 320
 constexpr int kWarps   = kThreads / 32;         // 10
 static_assert(kHidden % (kVector * 32) == 0);
 
-// Sums four per-thread values over the CTA; every thread receives the totals.
+// Sums four per-thread values over the CTA; every thread receives the totals (bit-exact via warp_sum4).
+template <bool SyncAfter = true>
 __device__ __forceinline__ float4 block_sum4(float4 v, float4* scratch) {
-    v.x = warp_sum(v.x);
-    v.y = warp_sum(v.y);
-    v.z = warp_sum(v.z);
-    v.w = warp_sum(v.w);
     const int lane = static_cast<int>(threadIdx.x) & 31;
     const int warp = static_cast<int>(threadIdx.x) >> 5;
-    if (lane == 0) scratch[warp] = v;
+    const float w  = warp_sum4(v.x, v.y, v.z, v.w, lane);
+    if (lane == 0) scratch[warp].x = w;
+    if (lane == 8) scratch[warp].y = w;
+    if (lane == 16) scratch[warp].z = w;
+    if (lane == 24) scratch[warp].w = w;
     __syncthreads();
     float4 total = make_float4(0.f, 0.f, 0.f, 0.f);
 #pragma unroll
-    for (int w = 0; w < kWarps; ++w) {
-        const float4 s = scratch[w];
+    for (int i = 0; i < kWarps; ++i) {
+        const float4 s = scratch[i];
         total.x += s.x;
         total.y += s.y;
         total.z += s.z;
         total.w += s.w;
     }
-    __syncthreads();
+    if constexpr (SyncAfter) __syncthreads();
     return total;
 }
 
@@ -129,7 +130,7 @@ __global__ __launch_bounds__(kThreads) void gr_norm_kernel(const float* __restri
                 for (int i = 0; i < kVector; ++i) dot[r] = fmaf(wf[i], rounded[s][i], dot[r]);
             }
         }
-        const float4 total = block_sum4(make_float4(dot[0], dot[1], dot[2], dot[3]), scratch);
+        const float4 total = block_sum4<false>(make_float4(dot[0], dot[1], dot[2], dot[3]), scratch);
         if (threadIdx.x == 0) {
             store_vec(inj + static_cast<std::int64_t>(token) * kStreams,
                       make_float4(2.f * sigmoid(total.x * 0.25f), 2.f * sigmoid(total.y * 0.25f),
