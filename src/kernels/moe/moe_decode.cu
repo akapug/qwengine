@@ -222,7 +222,9 @@ __global__ __launch_bounds__(32) void moe_route_decode_kernel(const float* __res
                                                               std::int32_t* __restrict__ idx,
                                                               float* __restrict__ wts) {
     // moe_up_decode waits on pdl_wait() before touching idx, so triggering early lets its CTAs
-    // schedule onto SMs while router_gemv completes and softmax/top-8 runs.
+    // schedule onto SMs while router_gemv completes and top-8/softmax runs.
+    // Softmax is strictly monotone and top-8 weights are renormalized, so selecting top-8 on raw
+    // logits first cancels the full-256 denominator and cuts 256 expf calls down to 8 in parallel.
     pdl_trigger();
     const int t    = static_cast<int>(blockIdx.x);
     const int lane = static_cast<int>(threadIdx.x);
@@ -230,39 +232,18 @@ __global__ __launch_bounds__(32) void moe_route_decode_kernel(const float* __res
     if (t >= M) return;
     const float* row = pdl_coherent(logits) + static_cast<std::int64_t>(t) * ld;
 
-    float v[8];
-    float vmax = -INFINITY;
-#pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        v[i] = row[lane + i * 32];
-        vmax = fmaxf(vmax, v[i]);
-    }
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) vmax = fmaxf(vmax, __shfl_xor_sync(0xffffffffu, vmax, o));
-
-    float p[8];
-    float psum = 0.0f;
-#pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        p[i] = expf(v[i] - vmax);
-        psum += p[i];
-    }
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) psum += __shfl_xor_sync(0xffffffffu, psum, o);
-    const float inv_sum = 1.0f / psum;
-
     std::uint64_t keys[8];
     std::uint64_t my_best = 0ull;
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
-        const float prob = p[i] * inv_sum;
-        const std::uint64_t key = score_id_order_key(prob, lane + i * 32);
-        keys[i] = key;
+        const std::uint64_t key = score_id_order_key(row[lane + i * 32], lane + i * 32);
+        keys[i]                 = key;
         if (key > my_best) my_best = key;
     }
 
-    int sel_e[TOPK];
-    float sel_w[TOPK];
+    int my_sel_e   = 0;
+    float my_sel_v = 0.0f;
+    float vmax     = 0.0f;
 #pragma unroll
     for (int k = 0; k < TOPK; ++k) {
         std::uint64_t win = my_best;
@@ -271,8 +252,11 @@ __global__ __launch_bounds__(32) void moe_route_decode_kernel(const float* __res
             const std::uint64_t other = __shfl_xor_sync(0xffffffffu, win, o);
             if (other > win) win = other;
         }
-        sel_e[k] = id_from_order_key(win);
-        sel_w[k] = score_from_order_key(win);
+        if (k == 0) vmax = score_from_order_key(win);
+        if (lane == k) {
+            my_sel_e = id_from_order_key(win);
+            my_sel_v = score_from_order_key(win);
+        }
         if (my_best == win) {
             std::uint64_t next = 0ull;
 #pragma unroll
@@ -287,16 +271,15 @@ __global__ __launch_bounds__(32) void moe_route_decode_kernel(const float* __res
         }
     }
 
-    if (lane == 0) {
-        float wsum = 0.0f;
-#pragma unroll
-        for (int k = 0; k < TOPK; ++k) wsum += sel_w[k];
-        const float inv_w = wsum > 0.0f ? (1.0f / wsum) : 0.0f;
-#pragma unroll
-        for (int k = 0; k < TOPK; ++k) {
-            idx[t * TOPK + k] = sel_e[k];
-            wts[t * TOPK + k] = sel_w[k] * inv_w;
-        }
+    if (lane < TOPK) {
+        const float w_raw = expf(my_sel_v - vmax);
+        float wsum        = w_raw;
+        wsum += __shfl_xor_sync(0xffu, wsum, 4);
+        wsum += __shfl_xor_sync(0xffu, wsum, 2);
+        wsum += __shfl_xor_sync(0xffu, wsum, 1);
+        const float inv_w    = wsum > 0.0f ? (1.0f / wsum) : 0.0f;
+        idx[t * TOPK + lane] = my_sel_e;
+        wts[t * TOPK + lane] = w_raw * inv_w;
     }
 }
 

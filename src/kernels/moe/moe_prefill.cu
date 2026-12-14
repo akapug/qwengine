@@ -12,6 +12,7 @@
 #include "kernels/common/pdl.cuh"
 #include "kernels/common/mma.cuh"
 #include "kernels/common/nvfp4_codec.cuh"
+#include "kernels/common/score_id_order.cuh"
 #include <cstring>
 
 #include <cuda_bf16.h>
@@ -115,76 +116,60 @@ int moe_tiles_capacity(int max_T) {
 __global__ void prefill_topk_kernel(const float* __restrict__ logits, int ld, int T,
                                     int* __restrict__ idx, float* __restrict__ wts,
                                     int* __restrict__ counts) {
-    const int t = static_cast<int>(blockIdx.x) * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    const int t    = static_cast<int>(blockIdx.x) * (blockDim.x >> 5) + (threadIdx.x >> 5);
     const int lane = static_cast<int>(threadIdx.x) & 31;
     if (t >= T) return;
     const float* row = logits + static_cast<std::int64_t>(t) * ld;
 
-    float v[8];
-    float vmax = -INFINITY;
+    std::uint64_t keys[8];
+    std::uint64_t my_best = 0ull;
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
-        v[i] = row[lane + i * 32];
-        vmax = fmaxf(vmax, v[i]);
+        const std::uint64_t key = score_id_order_key(row[lane + i * 32], lane + i * 32);
+        keys[i]                 = key;
+        if (key > my_best) my_best = key;
     }
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) vmax = fmaxf(vmax, __shfl_xor_sync(0xffffffffu, vmax, o));
 
-    float p[8];
-    float psum = 0.0f;
-#pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        p[i] = expf(v[i] - vmax);
-        psum += p[i];
-    }
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) psum += __shfl_xor_sync(0xffffffffu, psum, o);
-    const float inv_sum = 1.0f / psum;
-#pragma unroll
-    for (int i = 0; i < 8; ++i) p[i] *= inv_sum;
-
-    int sel_e[kTopK];
-    float sel_w[kTopK];
+    int my_sel_e   = 0;
+    float my_sel_v = 0.0f;
+    float vmax     = 0.0f;
 #pragma unroll
     for (int k = 0; k < kTopK; ++k) {
-        float best = -INFINITY;
-        int be = kExperts;
-#pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            const int id = lane + i * 32;
-            if (p[i] > best || (p[i] == best && id < be)) {
-                best = p[i];
-                be = id;
-            }
-        }
+        std::uint64_t win = my_best;
 #pragma unroll
         for (int o = 16; o > 0; o >>= 1) {
-            const float ob = __shfl_xor_sync(0xffffffffu, best, o);
-            const int oe = __shfl_xor_sync(0xffffffffu, be, o);
-            if (ob > best || (ob == best && oe < be)) {
-                best = ob;
-                be = oe;
-            }
+            const std::uint64_t other = __shfl_xor_sync(0xffffffffu, win, o);
+            if (other > win) win = other;
         }
-        sel_e[k] = be;
-        sel_w[k] = best;
+        if (k == 0) vmax = score_from_order_key(win);
+        if (lane == k) {
+            my_sel_e = id_from_order_key(win);
+            my_sel_v = score_from_order_key(win);
+        }
+        if (my_best == win) {
+            std::uint64_t next = 0ull;
 #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            if (lane + i * 32 == be) p[i] = -INFINITY;
+            for (int i = 0; i < 8; ++i) {
+                if (keys[i] == win) {
+                    keys[i] = 0ull;
+                } else if (keys[i] > next) {
+                    next = keys[i];
+                }
+            }
+            my_best = next;
         }
     }
 
-    if (lane == 0) {
-        float wsum = 0.0f;
-#pragma unroll
-        for (int k = 0; k < kTopK; ++k) wsum += sel_w[k];
-        const float inv_w = wsum > 0.0f ? (1.0f / wsum) : 0.0f;
-#pragma unroll
-        for (int k = 0; k < kTopK; ++k) {
-            idx[static_cast<std::size_t>(t) * kTopK + k] = sel_e[k];
-            wts[static_cast<std::size_t>(t) * kTopK + k] = sel_w[k] * inv_w;
-            atomicAdd(counts + sel_e[k], 1);
-        }
+    if (lane < kTopK) {
+        const float w_raw = expf(my_sel_v - vmax);
+        float wsum        = w_raw;
+        wsum += __shfl_xor_sync(0xffu, wsum, 4);
+        wsum += __shfl_xor_sync(0xffu, wsum, 2);
+        wsum += __shfl_xor_sync(0xffu, wsum, 1);
+        const float inv_w                             = wsum > 0.0f ? (1.0f / wsum) : 0.0f;
+        idx[static_cast<std::size_t>(t) * kTopK + lane] = my_sel_e;
+        wts[static_cast<std::size_t>(t) * kTopK + lane] = w_raw * inv_w;
+        atomicAdd(counts + my_sel_e, 1);
     }
 }
 
