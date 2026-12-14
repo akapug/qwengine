@@ -69,15 +69,25 @@ __device__ __forceinline__ auto simt_lane_preload(const Output& output, const Ro
     constexpr int kGroup         = output_row_group<Output>();
     constexpr int kUnitsPerToken = Rows / kGroup;
     constexpr int kTotalUnits    = Tile * kUnitsPerToken;
-    if constexpr (!PairRows && KSplit == 1 && kGroup == 4 && Rows == 4 && Tile <= 8 &&
-                  output_has_stream_mix<Output>()) {
-        return nullptr;
-    } else if constexpr (!PairRows && requires { typename Output::Preload; } &&
-                         kTotalUnits <= kWarpSize) {
+    constexpr bool kCanUsePreload =
+        KSplit > 1
+            ? ((kGroup == 1 || kGroup == 4) && kTotalUnits <= kWarpSize)
+            : ((kGroup == 4 && Rows == 4 && Tile <= 8 && !output_has_stream_mix<Output>()) ||
+               (kGroup == 1 && (Rows == 4 || Rows == 2) && Tile <= 8));
+    if constexpr (!PairRows && requires { typename Output::Preload; } && kCanUsePreload) {
         typename Output::Preload value{};
         if constexpr (KSplit == 1 && kGroup == 1 && Rows == 4 && Tile <= 8) {
             const int local_row   = lane >> 3;
             const int local_token = lane & 7;
+            if (local_token < Tile) {
+                const int token = token0 + local_token;
+                if (token < live_tokens) {
+                    value = output.preload(row_policy.weight_row(row_begin, local_row), token);
+                }
+            }
+        } else if constexpr (KSplit == 1 && kGroup == 1 && Rows == 2 && Tile <= 8) {
+            const int local_row   = lane >> 4;
+            const int local_token = ((lane & 7) << 1) | ((lane >> 3) & 1);
             if (local_token < Tile) {
                 const int token = token0 + local_token;
                 if (token < live_tokens) {
@@ -590,6 +600,52 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
                 output.store(row, token, val * scale(row), preloaded);
             } else {
                 output.store(row, token, val * scale(row));
+            }
+        }
+    } else if constexpr (kRows == 2 && kTile <= 8 && (PairRows || kGroup == 1)) {
+        // Fast path for KSplit=1, kRows=2 (OutSwiGlu n1024_k2048 & OutSharedScale n2048_k512):
+        // packs 2 tokens (4 values) per warp_sum4 (6 shuffles) + optional warp_sum2 (5 shuffles)
+        // for odd kTile, cutting 80 serial shuffles on C8 to 24 (elementwise) or 25 (SwiGLU).
+        // Lane mapping: local_row = lane >> 4, parity = (lane >> 3) & 1, p_idx = lane & 7,
+        // local_token = 2 * p_idx + parity.
+        constexpr int kPairs = kTile / 2;
+        float qsum[kPairs > 0 ? kPairs : 1];
+#pragma unroll
+        for (int p = 0; p < kPairs; ++p) {
+            qsum[p] = warp_sum4(raw[4 * p + 0], raw[4 * p + 2], raw[4 * p + 1], raw[4 * p + 3], lane);
+        }
+        float tail_sum = 0.0F;
+        if constexpr ((kTile & 1) != 0) {
+            tail_sum = warp_sum2(raw[4 * kPairs + 0], raw[4 * kPairs + 1], lane);
+        }
+        const int p_idx       = lane & 7;
+        const int parity      = (lane >> 3) & 1;
+        const int local_token = (p_idx << 1) | parity;
+        float val             = 0.0F;
+#pragma unroll
+        for (int p = 0; p < kPairs; ++p) {
+            if (p_idx == p) val = qsum[p];
+        }
+        if constexpr ((kTile & 1) != 0) {
+            if (p_idx == kPairs && parity == 0) val = tail_sum;
+        }
+        const int token = token0 + local_token;
+        if constexpr (PairRows) {
+            const float up_val = __shfl_down_sync(kFullWarpMask, val, 16);
+            if (lane < 16 && local_token < kTile && token < live_tokens) {
+                const int gate_row = row_policy.weight_row(row_begin, 0);
+                const int up_row   = row_policy.weight_row(row_begin, 1);
+                output.store_pair(row_begin, token, val * scale(gate_row), up_val * scale(up_row));
+            }
+        } else {
+            const int local_row = lane >> 4;
+            if (local_token < kTile && token < live_tokens) {
+                const int row = row_policy.weight_row(row_begin, local_row);
+                if constexpr (kHasPreload) {
+                    output.store(row, token, val * scale(row), preloaded);
+                } else {
+                    output.store(row, token, val * scale(row));
+                }
             }
         }
     } else {

@@ -47,7 +47,12 @@ void launch_fp8_simt(const Fp8Call& call) {
     constexpr int blocks = Geometry::kOutputRows / Schedule::kRowsPerCta *
                            ((Capacity + Schedule::kTokenTile - 1) / Schedule::kTokenTile);
     const auto output = Traits::make(*call.epilogue, Geometry::kOutputRows);
-    if (FullColumns || call.tokens == Capacity) {
+    if constexpr (FullColumns) {
+        CUDA_CHECK(pdl_launch(fp8_simt_kernel<Geometry, Capacity, Schedule, typename Traits::Output,
+                                              Rows, kPair, false, Int8, H64>,
+                              dim3(blocks), dim3(Schedule::kThreads), 0, call.stream, call.x,
+                              call.codes, call.scales, output, Rows{}, Capacity));
+    } else if (call.tokens == Capacity) {
         CUDA_CHECK(pdl_launch(fp8_simt_kernel<Geometry, Capacity, Schedule, typename Traits::Output,
                                               Rows, kPair, false, Int8, H64>,
                               dim3(blocks), dim3(Schedule::kThreads), 0, call.stream, call.x,

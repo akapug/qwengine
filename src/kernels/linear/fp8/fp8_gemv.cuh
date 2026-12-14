@@ -351,6 +351,20 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
         totals[1]        = __shfl_sync(kFullWarpMask, sum4, 8);
         totals[2]        = __shfl_sync(kFullWarpMask, sum4, 16);
         totals[3]        = __shfl_sync(kFullWarpMask, sum4, 24);
+    } else if constexpr (Schedule::kRowsPerWarp == 2) {
+        float raw[2];
+#pragma unroll
+        for (int local_row = 0; local_row < 2; ++local_row) {
+            float total = 0.0F;
+#pragma unroll
+            for (int chain = 0; chain < Schedule::kAccumulatorChains; ++chain) {
+                total += accumulators[local_row][chain];
+            }
+            raw[local_row] = total;
+        }
+        const float sum2 = warp_sum2(raw[0], raw[1], lane);
+        totals[0]        = __shfl_sync(kFullWarpMask, sum2, 0);
+        totals[1]        = __shfl_sync(kFullWarpMask, sum2, 16);
     } else {
 #pragma unroll
         for (int local_row = 0; local_row < Schedule::kRowsPerWarp; ++local_row) {

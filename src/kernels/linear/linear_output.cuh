@@ -138,17 +138,26 @@ struct OutSwiGlu {
 };
 
 // y[t][row] = sigmoid(gate_logit[t * stride]) * v (FP32).
+// Preload: sigmoid(gate_logit[t]) fetched after pdl_wait() so SFU + DRAM latency hide behind the loop.
 struct OutSharedScale {
+    using Preload = float;
     float* data;
     const float* gate_logit;
     std::int32_t gate_stride;
     std::int32_t ld;
 
     __device__ __forceinline__ float gate(std::int32_t token) const {
-        return sigmoid(gate_logit[static_cast<std::int64_t>(token) * gate_stride]);
+        return sigmoid(pdl_coherent(gate_logit)[static_cast<std::int64_t>(token) * gate_stride]);
+    }
+    __device__ __forceinline__ float preload(std::int32_t, std::int32_t token) const {
+        return gate(token);
+    }
+    __device__ __forceinline__ void store(std::int32_t row, std::int32_t token, float v,
+                                          float g) const {
+        data[static_cast<std::int64_t>(token) * ld + row] = g * v;
     }
     __device__ __forceinline__ void store(std::int32_t row, std::int32_t token, float v) const {
-        data[static_cast<std::int64_t>(token) * ld + row] = gate(token) * v;
+        store(row, token, v, gate(token));
     }
     __device__ __forceinline__ void store8(std::int32_t row, std::int32_t token,
                                            const float (&v)[8]) const {
