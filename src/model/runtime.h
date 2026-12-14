@@ -130,6 +130,11 @@ public:
     void snapshot_to(void* host) const;
     void restore_from(const void* host, int32_t position, const io::NgramHistory& history);
 
+    // Full branch snapshots (non-position state + active [0..position) QSA KV & indexer planes).
+    [[nodiscard]] std::size_t full_snapshot_bytes(int32_t position) const;
+    void snapshot_full_to(void* host, int32_t position) const;
+    void restore_full_from(const void* host, int32_t position, const io::NgramHistory& history);
+
     [[nodiscard]] std::string summary() const;
 
 private:

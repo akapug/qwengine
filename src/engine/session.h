@@ -45,7 +45,7 @@ inline constexpr std::int32_t kSnapshotInterval = 4096;
 
 class SessionStore {
 public:
-    explicit SessionStore(std::uint32_t slots) : slots_(slots) {}
+    explicit SessionStore(std::uint32_t slots);
 
     struct Entry {
         std::int32_t position = 0;
@@ -54,9 +54,43 @@ public:
         std::unique_ptr<PinnedHostBuffer> buffer;
     };
 
+    // Full parked branch snapshot (non-position state + active QSA KV & indexer planes) so
+    // diverging requests (subagents, title generation, parallel chats) do not evict a long
+    // conversation's KV prefix.
+    struct Branch {
+        std::uint64_t id       = 0;
+        std::int32_t position  = 0;
+        io::NgramHistory history{};
+        std::uint64_t last_use = 0;
+        std::vector<std::int32_t> tokens;
+        std::vector<std::uint8_t> data;
+    };
+
+    struct BranchMatch {
+        std::uint64_t id      = 0;
+        std::int32_t position = 0;
+    };
+
+    // Pure query: position that restore_best() would reuse for (lcp, prompt_len), or 0.
+    [[nodiscard]] std::int32_t preview_live_reuse(std::size_t lcp, std::size_t prompt_len) const;
+
     // Restores into `rt` the best snapshot for a prompt (see the reuse rule); returns the restored
     // position or 0 when none applies (the caller then resets the sequence).
     std::int32_t restore_best(model::ModelRuntime& rt, std::size_t lcp, std::size_t prompt_len);
+
+    // Queries parked branches for the deepest reusable prefix match against `prompt`.
+    [[nodiscard]] std::optional<BranchMatch> find_best_branch(
+        std::span<const std::int32_t> prompt) const;
+
+    // Parks the live runtime state + `seq` into the LRU branch cache before a diverging request
+    // overwrites GPU KV/GDN state. If `protect_branch_id != 0`, that branch will not be evicted.
+    bool park_branch(const model::ModelRuntime& rt, std::span<const std::int32_t> seq,
+                     std::uint64_t protect_branch_id = 0);
+
+    // Restores full GPU state from the parked branch with `branch_id`, returning its position (or
+    // 0 if not found). Clears stale linear snapshots and records a fresh linear snapshot at that
+    // position.
+    std::int32_t restore_branch(model::ModelRuntime& rt, std::uint64_t branch_id);
 
     // Snapshots the runtime at rt.position() (> 0). Replaces a snapshot at the same position;
     // otherwise uses a free slot (pinned buffer allocated lazily) or evicts the least recently
@@ -71,14 +105,21 @@ public:
     [[nodiscard]] std::uint32_t occupied() const noexcept {
         return static_cast<std::uint32_t>(entries_.size());
     }
+    [[nodiscard]] std::size_t branch_count() const noexcept { return branches_.size(); }
+    [[nodiscard]] std::size_t branch_bytes() const noexcept { return branch_bytes_; }
     [[nodiscard]] std::optional<std::int32_t> newest_position() const noexcept;
     [[nodiscard]] std::size_t pinned_bytes() const noexcept;
 
 private:
     std::uint32_t slots_;
-    std::uint64_t clock_ = 0;
+    std::uint64_t clock_          = 0;
+    std::uint64_t next_branch_id_ = 1;
+    std::size_t branch_budget_bytes_ = 0;
+    std::size_t max_branches_        = 4;
+    std::size_t branch_bytes_        = 0;
     std::vector<Entry> entries_;
     std::vector<std::unique_ptr<PinnedHostBuffer>> free_;
+    std::vector<Branch> branches_;
 };
 
 } // namespace qwengine::engine

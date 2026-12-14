@@ -578,12 +578,24 @@ void Engine::Impl::process(RequestState& rq) {
     apply_spec_relaxed(sampling, options.speculative);
     runner_->set_sampling(sampling);
 
-    // Session reuse.
+    // Session reuse (live linear snapshots + multi-branch LRU prefix cache).
     std::int32_t reused = 0;
     try {
         if (rq.prompt.allow_prefix_reuse && rq.options.execution.allow_prefix_reuse) {
-            const std::size_t lcp = engine::common_prefix(seq_, prompt);
-            reused                = sessions_->restore_best(*rt_, lcp, prompt.size());
+            const std::size_t lcp         = engine::common_prefix(seq_, prompt);
+            const std::int32_t live_pos   = sessions_->preview_live_reuse(lcp, prompt.size());
+            const auto branch_match       = sessions_->find_best_branch(prompt);
+            const bool use_branch         = branch_match.has_value() && branch_match->position > live_pos;
+            const std::uint64_t keep_id   = use_branch ? branch_match->id : 0;
+            // Park the current live session before rewinding/resetting it on a diverging request.
+            if (!seq_.empty() && rt_->position() > 0 && (use_branch || live_pos < rt_->position())) {
+                sessions_->park_branch(*rt_, seq_, keep_id);
+            }
+            if (use_branch) {
+                reused = sessions_->restore_branch(*rt_, branch_match->id);
+            } else {
+                reused = sessions_->restore_best(*rt_, lcp, prompt.size());
+            }
         }
         if (reused == 0) {
             rt_->reset_sequence();

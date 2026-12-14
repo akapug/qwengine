@@ -65,6 +65,8 @@ class ModelState {
   [[nodiscard]] int32_t capacity() const noexcept { return capacity_; }
   [[nodiscard]] int32_t max_blocks() const noexcept { return capacity_ / 4; }
   [[nodiscard]] std::size_t bytes() const noexcept { return bytes_; }
+  [[nodiscard]] const StateOptions& options() const noexcept { return options_; }
+  [[nodiscard]] unsigned char* base() const noexcept { return base_; }
   [[nodiscard]] kernels::QsaKvFormat kv_format() const noexcept { return options_.kv_format; }
 
   // GDN: one state pool + verify record buffer per recurrent loop pass (source == destination).
