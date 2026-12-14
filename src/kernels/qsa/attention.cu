@@ -404,6 +404,61 @@ __device__ __forceinline__ void load_chunk(const KvPlanes& cache, int kv_head, c
 }
 
 
+__device__ __forceinline__ int swz256_b(int row, int seg16) {
+    return row * 256 + ((seg16 ^ (row & 7)) << 4);
+}
+
+// Fused K8V8 raw-FP8 K-load (no FP16 unpack) + V-prefetch for sm_89+ mma_fp8_e4m3 QK^T.
+__device__ __forceinline__ void load_k8v8_k_fp8_and_prefetch_v(
+    const KvPlanes& cache, int kv_head, const int* pos, std::uint8_t* sk_fp8, float* kscale_smem,
+    float* vscale_smem, int4 (&v_codes)[kChunkKeys * (kD / 16) / kThreads], int thread) {
+    constexpr int kParts = kD / 16;                         // 16 codes per part
+    constexpr int kLoads = kChunkKeys * kParts / kThreads;  // 4 per thread
+    const auto* k_plane  = static_cast<const std::uint8_t*>(cache.k);
+    const auto* v_plane  = static_cast<const std::uint8_t*>(cache.v);
+    const auto* ks_plane = static_cast<const __half*>(cache.k_scale);
+    const auto* vs_plane = static_cast<const __half*>(cache.v_scale);
+    if (thread < kChunkKeys) {
+        const int p = pos[thread];
+        if (p >= 0) {
+            const int page        = paged_kv_physical_page(p);
+            const int off         = p & kPagedKVPageMask;
+            const std::int64_t si = kv_cache_fp8_scale_index<Geometry>(page, kv_head, off);
+            kscale_smem[thread]   = __half2float(ks_plane[si]);
+            vscale_smem[thread]   = __half2float(vs_plane[si]);
+        } else {
+            kscale_smem[thread] = 0.0f;
+            vscale_smem[thread] = 0.0f;
+        }
+    }
+    int4 k_codes[kLoads];
+#pragma unroll
+    for (int j = 0; j < kLoads; ++j) {
+        const int idx  = thread + j * kThreads;
+        const int key  = idx / kParts;
+        const int part = idx % kParts;
+        const int p    = pos[key];
+        if (p >= 0) {
+            const int page          = paged_kv_physical_page(p);
+            const int off           = p & kPagedKVPageMask;
+            const std::int64_t coff = kv_cache_fp8_code_index<Geometry>(page, kv_head, part * 16, off);
+            k_codes[j]              = load_vec<int4>(k_plane + coff);
+            v_codes[j]              = load_vec<int4>(v_plane + coff);
+        } else {
+            k_codes[j] = make_int4(0, 0, 0, 0);
+            v_codes[j] = make_int4(0, 0, 0, 0);
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < kLoads; ++j) {
+        const int idx  = thread + j * kThreads;
+        const int key  = idx / kParts;
+        const int part = idx % kParts;
+        store_vec(sk_fp8 + swz256_b(key, part), k_codes[j]);
+    }
+    __syncthreads();
+}
+
 // Fused K8V8 K-load + V-prefetch: computes paged KV address once per key/part, issues both K and
 // V 16B loads before K->FP16 unpack so V DRAM latency hides behind K unpack, barrier, and QK^T.
 __device__ __forceinline__ void load_k8v8_k_and_prefetch_v(
@@ -923,20 +978,42 @@ __global__ __launch_bounds__(kThreads, Format == QsaKvFormat::K8V8 ? 3 : 2) void
             for (int r = 0; r < 8; ++r) values[r] = 0.0f;
         }
         float q_sc = 1.0f;
-        if constexpr (Format == QsaKvFormat::K8V8 || Format == QsaKvFormat::K8V4) {
-            float l1 = 0.0f;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+        constexpr bool kUseFp8Qk = (Format == QsaKvFormat::K8V8);
+#else
+        constexpr bool kUseFp8Qk = false;
+#endif
+        if constexpr (kUseFp8Qk) {
+            float amax = 0.0f;
 #pragma unroll
-            for (int r = 0; r < 8; ++r) l1 += fabsf(values[r]);
-            l1 = warp_sum(l1);
-            // Keys are raw E4M3 codes (|k| <= 448). Accumulating 128-dim halves in FP16 stays
-            // strictly bounded by |sum| <= 448 * l1 / q_sc <= 58000 << 65504.
-            q_sc = fmaxf(1.0f, l1 * (448.0f / 58000.0f));
-        }
-        const float inv_qsc = 1.0f / q_sc;
-        if (lane == 0) sqscale[row] = q_sc;
+            for (int r = 0; r < 8; ++r) amax = fmaxf(amax, fabsf(values[r]));
+            amax = warp_max(amax);
+            q_sc = amax > 0.0f ? (amax / 448.0f) : 1.0f;
+            const float inv_qsc = amax > 0.0f ? (448.0f / amax) : 0.0f;
+            if (lane == 0) sqscale[row] = q_sc;
+            auto* sq_fp8 = reinterpret_cast<std::uint8_t*>(sq);
 #pragma unroll
-        for (int r = 0; r < 8; ++r) {
-            sq[row * kStride + lane + 32 * r] = E::from_float(values[r] * inv_qsc);
+            for (int r = 0; r < 8; ++r) {
+                const int d = lane + 32 * r;
+                sq_fp8[swz256_b(row, d >> 4) + (d & 15)] =
+                    __nv_cvt_float_to_fp8(values[r] * inv_qsc, __NV_SATFINITE, __NV_E4M3);
+            }
+        } else {
+            if constexpr (Format == QsaKvFormat::K8V8 || Format == QsaKvFormat::K8V4) {
+                float l1 = 0.0f;
+#pragma unroll
+                for (int r = 0; r < 8; ++r) l1 += fabsf(values[r]);
+                l1 = warp_sum(l1);
+                // Keys are raw E4M3 codes (|k| <= 448). Accumulating 128-dim halves in FP16 stays
+                // strictly bounded by |sum| <= 448 * l1 / q_sc <= 58000 << 65504.
+                q_sc = fmaxf(1.0f, l1 * (448.0f / 58000.0f));
+            }
+            const float inv_qsc = 1.0f / q_sc;
+            if (lane == 0) sqscale[row] = q_sc;
+#pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                sq[row * kStride + lane + 32 * r] = E::from_float(values[r] * inv_qsc);
+            }
         }
     }
     if (thread == 0) {
@@ -1128,19 +1205,47 @@ __global__ __launch_bounds__(kThreads, Format == QsaKvFormat::K8V8 ? 3 : 2) void
             cur_i1_reg = sstate[1];
         }
         int4 v_codes[kChunkKeys * (kD / 16) / kThreads];
-        if constexpr (Format == QsaKvFormat::K8V8) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+        constexpr bool kUseFp8QkLoop = (Format == QsaKvFormat::K8V8);
+#else
+        constexpr bool kUseFp8QkLoop = false;
+#endif
+        if constexpr (kUseFp8QkLoop) {
+            load_k8v8_k_fp8_and_prefetch_v(cache, kv_head, spos,
+                                           reinterpret_cast<std::uint8_t*>(sk), skscale, svscale,
+                                           v_codes, thread);
+        } else if constexpr (Format == QsaKvFormat::K8V8) {
             load_k8v8_k_and_prefetch_v(cache, kv_head, spos, sk, skscale, svscale, v_codes, thread);
         } else {
             load_chunk<Format>(cache, kv_head, spos, sk, sv, skscale, svscale, thread);
         }
 
-        // S = Q K^T (full 16x8x16 MMA: rows 0..7 = t0, rows 8..15 = t1).
-        // For K8V8/K8V4, keys are raw E4M3 codes (|k| <= 448), so two 128-dim FP16-accumulating
-        // halves guarded by Holder L1 `sqscale` stay bounded (|half_sum| <= 58000 < 65504).
-        // For K4V4 (already group-16 scaled FP16 keys, |k| up to 2688), accumulate directly in FP32.
+        // S = Q K^T (full 16x8x16 FP16 or 16x8x32 FP8 MMA: rows 0..7 = t0, rows 8..15 = t1).
         {
             float acc[4] = {};
-            if constexpr (Format == QsaKvFormat::K8V8 || Format == QsaKvFormat::K8V4) {
+            if constexpr (kUseFp8QkLoop) {
+                const auto* sq_fp8 = reinterpret_cast<const std::uint8_t*>(sq);
+                const auto* sk_fp8 = reinterpret_cast<const std::uint8_t*>(sk);
+                const int a_mat    = lane >> 3;
+                const int a_row    = (lane & 7) + ((a_mat & 1) << 3);
+                const int a_half   = a_mat >> 1;
+                const int b_row    = warp * 8 + (lane & 7);
+                const int b_q      = lane >> 3;
+#pragma unroll
+                for (int ks = 0; ks < kD / 32; ks += 2) {
+                    unsigned b0, b1, b2, b3;
+                    ldmatrix_x4(b0, b1, b2, b3, smem_addr(sk_fp8 + swz256_b(b_row, ks * 2 + b_q)));
+                    unsigned qa0[4], qa1[4];
+                    ldmatrix_x4(qa0[0], qa0[1], qa0[2], qa0[3],
+                                smem_addr(sq_fp8 + swz256_b(a_row, ks * 2 + a_half)));
+                    ldmatrix_x4(qa1[0], qa1[1], qa1[2], qa1[3],
+                                smem_addr(sq_fp8 + swz256_b(a_row, (ks + 1) * 2 + a_half)));
+                    mma_fp8_e4m3(acc[0], acc[1], acc[2], acc[3], qa0[0], qa0[1], qa0[2], qa0[3], b0,
+                                 b1);
+                    mma_fp8_e4m3(acc[0], acc[1], acc[2], acc[3], qa1[0], qa1[1], qa1[2], qa1[3], b2,
+                                 b3);
+                }
+            } else if constexpr (Format == QsaKvFormat::K8V8 || Format == QsaKvFormat::K8V4) {
 #pragma unroll
                 for (int half = 0; half < 2; ++half) {
                     unsigned d0 = 0u, d1 = 0u;
