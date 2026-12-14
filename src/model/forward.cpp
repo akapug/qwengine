@@ -330,8 +330,9 @@ void Forward::qsa(const QsaWeights& w, int32_t cache, int32_t layer_idx, float* 
         k::indexer_score_topk(ws.q_idx, st.block_keys, io.positions, T, max_blocks, ws.score_ws,
                               ws.score_ws_bytes, ws.selected, ws.counts, s);
     }
+    const int32_t first_pos = (io.pass == Pass::Prefill) ? (io.last_position - T + 1) : -1;
     k::qsa_attention(st.kv, ws.q, ws.qkv, io.positions, ws.selected, ws.counts, T, ws.attn_ws,
-                     ws.attn_ws_bytes, ws.attn, s);
+                     ws.attn_ws_bytes, ws.attn, s, first_pos);
     if (proj_in_hook_ && io.pass == Pass::Prefill && layer_idx >= 0) {
         check(cudaStreamSynchronize(s), "proj_in_hook qsa");
         proj_in_hook_(layer_idx, 0, ws.attn, dims::kQsaAttnOut, T);

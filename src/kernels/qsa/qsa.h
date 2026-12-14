@@ -162,6 +162,6 @@ size_t qsa_attention_workspace_bytes(int32_t max_tokens);
 void qsa_attention(const QsaKvCache& cache, const __nv_bfloat16* q, const __nv_bfloat16* qkv,
                    const int32_t* positions, const int32_t* selected, const int32_t* counts,
                    int32_t tokens, void* workspace, size_t workspace_bytes, __nv_bfloat16* out,
-                   cudaStream_t stream);
+                   cudaStream_t stream, int32_t first_pos = -1);
 
 }  // namespace qwengine::kernels
