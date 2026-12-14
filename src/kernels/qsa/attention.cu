@@ -999,30 +999,68 @@ __global__ __launch_bounds__(kThreads, Format == QsaKvFormat::K8V8 ? 3 : 2) void
                     if (need1) base1_reg = cur_b1;
                 }
             }
-            if (thread == 0) {
+            const int b0 = cur_i0_reg >> 2;
+            const int b1 = cur_i1_reg >> 2;
+            if (both_sparse && ((cur_i0_reg | cur_i1_reg) & 3) == 0 && b0 + 8 <= nb0_sel &&
+                b1 + 8 <= nb1_sel) {
+                // Parallel 16-lane sorted-union merge of the next 8 blocks from each query.
+                // Both inputs hold 8 strictly increasing finite block IDs, so their union always
+                // fills exact kChunkKeys = 32 keys. Rank in A u B follows inclusion-exclusion:
+                // rank(A[i]) = i + |B < A[i]| - |A n B < A[i]|.
+                if (thread < 16) {
+                    const int is_b   = thread >> 3;
+                    const int idx    = thread & 7;
+                    const int* mine  = is_b ? (ssel1 + (b1 - base1_reg)) : (ssel0 + (b0 - base0_reg));
+                    const int* other = is_b ? (ssel0 + (b0 - base0_reg)) : (ssel1 + (b1 - base1_reg));
+                    const int val    = mine[idx];
+                    int lo           = 0;
+                    if (other[lo + 4] < val) lo += 4;
+                    if (other[lo + 2] < val) lo += 2;
+                    if (other[lo + 1] < val) lo += 1;
+                    if (other[lo] < val) lo += 1;
+                    const bool has_eq         = (lo < 8) && (other[lo] == val);
+                    const unsigned eq_ballot  = __ballot_sync(0xffffu, has_eq);
+                    const unsigned my_eq_mask = is_b ? (eq_ballot >> 8) : (eq_ballot & 0xffu);
+                    const int dups_before     = __popc(my_eq_mask & ((1u << idx) - 1u));
+                    const int rank            = idx + lo - dups_before;
+                    const unsigned cons       = __ballot_sync(0xffffu, rank < 8);
+                    if (rank < 8 && (!is_b || !has_eq)) {
+                        const int mk = is_b ? 2 : (has_eq ? 3 : 1);
+                        const int p  = val * qsa::kBlock;
+                        const int n  = rank * 4;
+                        store_vec(spos + n, make_int4(p, p + 1, p + 2, p + 3));
+                        store_vec(smask + n, make_int4(mk, mk, mk, mk));
+                    }
+                    if (thread == 0) {
+                        sstate[0] = (b0 + __popc(cons & 0xffu)) << 2;
+                        sstate[1] = (b1 + __popc(cons >> 8)) << 2;
+                        sstate[2] = kChunkKeys;
+                    }
+                }
+            } else if (thread == 0) {
                 int i0 = cur_i0_reg;
                 int i1 = cur_i1_reg;
                 const int base0 = base0_reg;
                 const int base1 = base1_reg;
                 int n = 0;
-                // Fast path (99% of sparse chunks): both queries are on aligned 4-token blocks.
+                // Tail path for aligned sparse blocks near list end.
                 if (both_sparse && ((i0 | i1) & 3) == 0) {
-                    int b0 = i0 >> 2;
-                    int b1 = i1 >> 2;
-                    while (n < kChunkKeys && b0 < nb0_sel && b1 < nb1_sel) {
-                        const int v0 = ssel0[b0 - base0];
-                        const int v1 = ssel1[b1 - base1];
+                    int sb0 = i0 >> 2;
+                    int sb1 = i1 >> 2;
+                    while (n < kChunkKeys && sb0 < nb0_sel && sb1 < nb1_sel) {
+                        const int v0 = ssel0[sb0 - base0];
+                        const int v1 = ssel1[sb1 - base1];
                         int bm, mk;
-                        if (v0 < v1) { bm = v0; mk = 1; ++b0; }
-                        else if (v1 < v0) { bm = v1; mk = 2; ++b1; }
-                        else { bm = v0; mk = 3; ++b0; ++b1; }
+                        if (v0 < v1) { bm = v0; mk = 1; ++sb0; }
+                        else if (v1 < v0) { bm = v1; mk = 2; ++sb1; }
+                        else { bm = v0; mk = 3; ++sb0; ++sb1; }
                         const int p = bm * qsa::kBlock;
                         store_vec(spos + n, make_int4(p, p + 1, p + 2, p + 3));
                         store_vec(smask + n, make_int4(mk, mk, mk, mk));
                         n += 4;
                     }
-                    i0 = b0 << 2;
-                    i1 = b1 << 2;
+                    i0 = sb0 << 2;
+                    i1 = sb1 << 2;
                 }
                 if (n < kChunkKeys) {
                     auto pos0 = [&](int i) {
