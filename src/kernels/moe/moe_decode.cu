@@ -637,6 +637,16 @@ void moe_down_combine_decode(const __nv_bfloat16* act, std::int32_t M, const std
                        pdl, stream, act, idx, wts, experts.w2, experts.w2_scale, experts.w2_factor,
                        int(M), y_shared, inj, X);
         }
+    } else if (M == 7) {
+        if (use_par2) {
+            launch_pdl(moe_down_combine_decode_kernel<7, 2>, dim3(H / TILE), DOWN_GROUPS * 2 * 32,
+                       pdl, stream, act, idx, wts, experts.w2, experts.w2_scale, experts.w2_factor,
+                       int(M), y_shared, inj, X);
+        } else {
+            launch_pdl(moe_down_combine_decode_kernel<7, DOWN_PAR>, dim3(H / TILE), DOWN_WARPS * 32,
+                       pdl, stream, act, idx, wts, experts.w2, experts.w2_scale, experts.w2_factor,
+                       int(M), y_shared, inj, X);
+        }
     } else {
         if (use_par2) {
             launch_pdl(moe_down_combine_decode_kernel<MAXM, 2>, dim3(H / TILE),

@@ -290,9 +290,11 @@ void test_nvfp4_moe_decode_and_prefill() {
     };
 
     run_case(1, true);
+    run_case(3, true);
     run_case(4, true);
     run_case(5, true);
     run_case(6, true);
+    run_case(7, true);
     run_case(8, true);
     run_case(35, false);
     run_case(280, false);

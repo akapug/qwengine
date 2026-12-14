@@ -11,11 +11,15 @@ constexpr auto kKind = LinearEpilogue::SharedScale;
 using Gemv = Fp8GemvSchedule<2, 2, 4, 1, Fp8CodeCache::Default, 4, 4, 1>;
 using C2   = Fp8SimtSchedule<2, 2, 4, 2, 1, Fp8SimtActivationAccess::TokenPacked,
                              Fp8CodeCache::Default, 1, Fp8SimtBlockOrder::RowsContiguous, 4, 1>;
+using C3   = Fp8SimtSchedule<2, 2, 4, 3, 1, Fp8SimtActivationAccess::TokenPacked,
+                             Fp8CodeCache::Default, 1, Fp8SimtBlockOrder::RowsContiguous, 4, 1>;
 using C4   = Fp8SimtSchedule<2, 2, 4, 4, 1, Fp8SimtActivationAccess::TokenPacked,
                              Fp8CodeCache::Default, 1, Fp8SimtBlockOrder::RowsContiguous, 4, 1>;
 using C5   = Fp8SimtSchedule<2, 2, 4, 5, 1, Fp8SimtActivationAccess::TokenPacked,
                              Fp8CodeCache::Default, 1, Fp8SimtBlockOrder::RowsContiguous, 4, 1>;
 using C6   = Fp8SimtSchedule<2, 2, 4, 6, 1, Fp8SimtActivationAccess::TokenPacked,
+                             Fp8CodeCache::Default, 1, Fp8SimtBlockOrder::RowsContiguous, 4, 1>;
+using C7   = Fp8SimtSchedule<2, 2, 4, 7, 1, Fp8SimtActivationAccess::TokenPacked,
                              Fp8CodeCache::Default, 1, Fp8SimtBlockOrder::RowsContiguous, 4, 1>;
 using C8   = Fp8SimtSchedule<2, 2, 4, 8, 1, Fp8SimtActivationAccess::TokenPacked,
                              Fp8CodeCache::Default, 1, Fp8SimtBlockOrder::RowsContiguous, 4, 1>;
@@ -26,10 +30,12 @@ template <bool Int8 = false, bool H64 = false>
 Fp8LaunchFn select_a16(std::int32_t tokens) {
     if (tokens == 1) return launch_fp8_gemv<Geometry, kKind, Gemv, Int8, H64>;
     if (tokens <= 2) return launch_fp8_simt<Geometry, kKind, 2, C2, false, Int8, H64>;
-    if (tokens <= 4) return launch_fp8_simt<Geometry, kKind, 4, C4, false, Int8, H64>;
+    if (tokens == 3) return launch_fp8_simt<Geometry, kKind, 3, C3, true, Int8, H64>;
+    if (tokens == 4) return launch_fp8_simt<Geometry, kKind, 4, C4, true, Int8, H64>;
     if (tokens == 5) return launch_fp8_simt<Geometry, kKind, 5, C5, true, Int8, H64>;
     if (tokens == 6) return launch_fp8_simt<Geometry, kKind, 6, C6, true, Int8, H64>;
-    if (tokens <= 8) return launch_fp8_simt<Geometry, kKind, 8, C8, false, Int8, H64>;
+    if (tokens == 7) return launch_fp8_simt<Geometry, kKind, 7, C7, true, Int8, H64>;
+    if (tokens <= 8) return launch_fp8_simt<Geometry, kKind, 8, C8, true, Int8, H64>;
     return launch_fp8_simt<Geometry, kKind, 16, C16, false, Int8>;
 }
 } // namespace
