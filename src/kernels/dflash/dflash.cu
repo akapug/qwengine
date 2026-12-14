@@ -808,12 +808,54 @@ __device__ __forceinline__ unsigned long long warp_sort32_desc(unsigned long lon
     return v;
 }
 
-// Merge 16 incoming keys (held in lanes 0..15) into sorted top16 (held in lanes 0..15).
+// Merge two descending-sorted 16-element sequences (each held in lanes 0..15) in 5 bitonic stages.
+__device__ __forceinline__ unsigned long long warp_merge_sorted16(unsigned long long a_desc,
+                                                                  unsigned long long b_desc,
+                                                                  int lane) {
+    const unsigned long long a_min = __shfl_sync(0xffffffffu, a_desc, 15);
+    const unsigned long long b_max = __shfl_sync(0xffffffffu, b_desc, 0);
+    if (b_max <= a_min) return a_desc;
+    const unsigned long long b_asc = __shfl_sync(0xffffffffu, b_desc, 31 - lane);
+    unsigned long long v           = (lane < 16) ? a_desc : b_asc;
+#pragma unroll
+    for (int stride = 16; stride > 0; stride >>= 1) {
+        const unsigned long long o = __shfl_xor_sync(0xffffffffu, v, stride);
+        const bool lo_lane         = ((lane & stride) == 0);
+        v                          = lo_lane ? (v > o ? v : o) : (v < o ? v : o);
+    }
+    return v;
+}
+
+// Merge 16 incoming unsorted keys (held in lanes 0..15) into sorted top16 (held in lanes 0..15).
 __device__ __forceinline__ unsigned long long warp_merge_top16(unsigned long long top16,
                                                                unsigned long long in16, int lane) {
     const unsigned long long from_lo = __shfl_xor_sync(0xffffffffu, in16, 16);
     const unsigned long long v       = (lane < 16) ? top16 : from_lo;
     return warp_sort32_desc(v, lane);
+}
+
+// 3-step parallel tree reduction of 8 warps' sorted top-16 lists into warp 0's lanes 0..15.
+__device__ __forceinline__ unsigned long long block_reduce_top16_8warps(
+    unsigned long long smem[8][16], unsigned long long top16, int warp, int lane) {
+    if (lane < 16) smem[warp][lane] = top16;
+    __syncthreads();
+    if (warp < 4) {
+        const unsigned long long cand = (lane < 16) ? smem[warp + 4][lane] : 0ull;
+        top16                         = warp_merge_sorted16(top16, cand, lane);
+        if (lane < 16) smem[warp][lane] = top16;
+    }
+    __syncthreads();
+    if (warp < 2) {
+        const unsigned long long cand = (lane < 16) ? smem[warp + 2][lane] : 0ull;
+        top16                         = warp_merge_sorted16(top16, cand, lane);
+        if (lane < 16) smem[warp][lane] = top16;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        const unsigned long long cand = (lane < 16) ? smem[1][lane] : 0ull;
+        top16                         = warp_merge_sorted16(top16, cand, lane);
+    }
+    return top16;
 }
 
 __launch_bounds__(256) __global__
@@ -849,23 +891,13 @@ __launch_bounds__(256) __global__
         }
     }
 
-    // Reduce 8 warps' top-16 into 1 tile top-16 in shared memory.
+    // Reduce 8 warps' sorted top-16 into 1 tile top-16 via 3-step parallel bitonic merge.
     __shared__ unsigned long long smem[8][16];
-    if (lane < 16) smem[warp][lane] = top16;
-    __syncthreads();
-
-    if (warp == 0) {
-        unsigned long long merged = (lane < 16) ? smem[0][lane] : 0ull;
-#pragma unroll
-        for (int w = 1; w < 8; ++w) {
-            const unsigned long long cand = (lane < 16) ? smem[w][lane] : 0ull;
-            merged                        = warp_merge_top16(merged, cand, lane);
-        }
-        if (lane < 16) {
-            tile_ws[(static_cast<std::int64_t>(row) * kDflashTopkTiles + tile) *
-                        kDflashSelectorTopK +
-                    lane] = merged;
-        }
+    const unsigned long long merged = block_reduce_top16_8warps(smem, top16, warp, lane);
+    if (warp == 0 && lane < 16) {
+        tile_ws[(static_cast<std::int64_t>(row) * kDflashTopkTiles + tile) *
+                    kDflashSelectorTopK +
+                lane] = merged;
     }
 }
 
@@ -888,25 +920,20 @@ __launch_bounds__(256) __global__
     const unsigned long long* row_tiles =
         tile_ws + static_cast<std::int64_t>(row) * kDflashTopkTiles * kDflashSelectorTopK;
 
-    unsigned long long top16 = 0ull;
-    for (int t = warp; t < kDflashTopkTiles; t += 8) {
+    unsigned long long top16 = (lane < 16) ? row_tiles[warp * kDflashSelectorTopK + lane] : 0ull;
+    for (int t = warp + 8; t < kDflashTopkTiles; t += 8) {
+        const unsigned long long thresh = __shfl_sync(0xffffffffu, top16, 15);
+        // Tile t is already sorted descending; if its max <= our 16th-best, skip the whole tile.
+        if (row_tiles[t * kDflashSelectorTopK] <= thresh) continue;
         const unsigned long long cand =
             (lane < 16) ? row_tiles[t * kDflashSelectorTopK + lane] : 0ull;
-        top16 = warp_merge_top16(top16, cand, lane);
+        top16 = warp_merge_sorted16(top16, cand, lane);
     }
 
     __shared__ unsigned long long smem[8][16];
-    if (lane < 16) smem[warp][lane] = top16;
-    __syncthreads();
-
-    unsigned long long merged = 0ull;
+    unsigned long long merged = block_reduce_top16_8warps(smem, top16, warp, lane);
+    __shared__ unsigned long long base_thresh;
     if (warp == 0) {
-        merged = (lane < 16) ? smem[0][lane] : 0ull;
-#pragma unroll
-        for (int w = 1; w < 8; ++w) {
-            const unsigned long long cand = (lane < 16) ? smem[w][lane] : 0ull;
-            merged                        = warp_merge_top16(merged, cand, lane);
-        }
         if (id_map && lane < 16 && merged != 0ull) {
             const int local_id = id_from_order_key(merged);
             const float score  = score_from_order_key(merged);
@@ -916,37 +943,38 @@ __launch_bounds__(256) __global__
             // Re-sort in global token-id tie-break order in case id_map is non-monotonic.
             merged = warp_merge_top16(merged, 0ull, lane);
         }
+        if (lane == 15) base_thresh = merged;
     }
 
     if (supp_logits != nullptr && supp_ids != nullptr && supp_count_dev != nullptr) {
         const int n_supp = min(*supp_count_dev, kDflashMaxSupplement);
         if (n_supp > 0) {
+            __syncthreads();
+            const unsigned long long floor_key = base_thresh;
             const float* srow          = supp_logits + static_cast<std::int64_t>(row) * kDflashMaxSupplement;
             unsigned long long stop16  = 0ull;
             for (int base = warp * 32; base < n_supp; base += 256) {
                 const int j = base + lane;
                 const unsigned long long key =
                     (j < n_supp) ? score_id_order_key(srow[j], supp_ids[j]) : 0ull;
-                const unsigned long long thresh = __shfl_sync(0xffffffffu, stop16, 15);
+                const unsigned long long cur_thresh = __shfl_sync(0xffffffffu, stop16, 15);
+                const unsigned long long thresh     = cur_thresh > floor_key ? cur_thresh : floor_key;
                 if (__any_sync(0xffffffffu, key > thresh)) {
                     const bool any_lo = (__ballot_sync(0xffffffffu, key > thresh) & 0xFFFFu) != 0u;
                     if (any_lo) stop16 = warp_merge_top16(stop16, key, lane);
-                    const unsigned long long hi_key = __shfl_xor_sync(0xffffffffu, key, 16);
-                    const unsigned long long thresh2 = __shfl_sync(0xffffffffu, stop16, 15);
+                    const unsigned long long hi_key      = __shfl_xor_sync(0xffffffffu, key, 16);
+                    const unsigned long long cur_thresh2 = __shfl_sync(0xffffffffu, stop16, 15);
+                    const unsigned long long thresh2 =
+                        cur_thresh2 > floor_key ? cur_thresh2 : floor_key;
                     const bool any_hi =
                         (__ballot_sync(0xffffffffu, hi_key > thresh2) & 0xFFFFu) != 0u;
                     if (any_hi) stop16 = warp_merge_top16(stop16, hi_key, lane);
                 }
             }
-            __syncthreads();
-            if (lane < 16) smem[warp][lane] = stop16;
-            __syncthreads();
+            const unsigned long long supp_merged =
+                block_reduce_top16_8warps(smem, stop16, warp, lane);
             if (warp == 0) {
-#pragma unroll
-                for (int w = 0; w < 8; ++w) {
-                    const unsigned long long cand = (lane < 16) ? smem[w][lane] : 0ull;
-                    merged                        = warp_merge_top16(merged, cand, lane);
-                }
+                merged = warp_merge_sorted16(merged, supp_merged, lane);
             }
         }
     }

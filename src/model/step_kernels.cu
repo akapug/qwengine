@@ -5,6 +5,7 @@
 #include "kernels/common/pdl.cuh"
 #include "kernels/common/score_id_order.cuh"
 
+#include <algorithm>
 #include <stdexcept>
 
 namespace qwengine::model {
@@ -164,30 +165,40 @@ __device__ __forceinline__ unsigned long long block_max_key_256(unsigned long lo
 __device__ __forceinline__ unsigned long long scan_row_argmax_key(const float* row, int32_t vocab,
                                                                   int32_t block_idx,
                                                                   int32_t num_blocks) {
-  unsigned long long best = 0ull;
   const int32_t vec_n = vocab >> 2;
   const float4* row4 = reinterpret_cast<const float4*>(row);
   const int32_t tid = block_idx * int32_t(blockDim.x) + int32_t(threadIdx.x);
   const int32_t stride = num_blocks * int32_t(blockDim.x);
-  for (int32_t i = tid; i < vec_n; i += stride) {
+  // Strict '>' on monotonically increasing indices preserves exact lower-id tie-breaking
+  // (including -0.0f vs +0.0f) while avoiding 4x 64-bit order-key conversions per float4.
+  float best_v = -INFINITY;
+  int32_t best_i = INT_MAX;
+  int32_t i = tid;
+  if (i < vec_n) {
     const float4 v = row4[i];
     const int32_t base = i << 2;
-    const unsigned long long k0 = kernels::score_id_order_key(v.x, base);
-    const unsigned long long k1 = kernels::score_id_order_key(v.y, base + 1);
-    const unsigned long long k2 = kernels::score_id_order_key(v.z, base + 2);
-    const unsigned long long k3 = kernels::score_id_order_key(v.w, base + 3);
-    if (k0 > best) best = k0;
-    if (k1 > best) best = k1;
-    if (k2 > best) best = k2;
-    if (k3 > best) best = k3;
+    best_v = v.x;
+    best_i = base;
+    if (v.y > best_v) { best_v = v.y; best_i = base + 1; }
+    if (v.z > best_v) { best_v = v.z; best_i = base + 2; }
+    if (v.w > best_v) { best_v = v.w; best_i = base + 3; }
+    for (i += stride; i < vec_n; i += stride) {
+      const float4 u = row4[i];
+      const int32_t b = i << 2;
+      if (u.x > best_v) { best_v = u.x; best_i = b; }
+      if (u.y > best_v) { best_v = u.y; best_i = b + 1; }
+      if (u.z > best_v) { best_v = u.z; best_i = b + 2; }
+      if (u.w > best_v) { best_v = u.w; best_i = b + 3; }
+    }
   }
   if (block_idx == 0) {
     const int32_t tail = (vec_n << 2) + int32_t(threadIdx.x);
     if (tail < vocab) {
-      const unsigned long long kt = kernels::score_id_order_key(row[tail], tail);
-      if (kt > best) best = kt;
+      const float vt = row[tail];
+      if (vt > best_v || best_i == INT_MAX) { best_v = vt; best_i = tail; }
     }
   }
+  const unsigned long long best = kernels::score_id_order_key(best_v, best_i);
   return block_max_key_256(best);
 }
 
@@ -596,7 +607,18 @@ void step_greedy_verify_accept(const float* logits, int32_t T, int32_t vocab, co
                                kernels::GdnStepControl* gdn_control,
                                const kernels::SamplingConfig* config, bool do_mtp_transition,
                                cudaStream_t s) {
-  const dim3 grid(32, static_cast<unsigned int>(T));
+  // Fit 1 CTA per SM across all T rows (cuts atomic contention & avoids 2-vs-1 SM imbalance).
+  static const int32_t sms = [] {
+    int dev = 0, count = 0;
+    if (cudaGetDevice(&dev) == cudaSuccess &&
+        cudaDeviceGetAttribute(&count, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess &&
+        count > 0) {
+      return count;
+    }
+    return 128;
+  }();
+  const int32_t blocks_x = std::clamp(sms / std::max<int32_t>(1, T), 16, 64);
+  const dim3 grid(static_cast<unsigned int>(blocks_x), static_cast<unsigned int>(T));
   CUDA_CHECK(kernels::pdl_launch(greedy_verify_accept_kernel, grid, dim3(256), 0, s, logits, T,
                                  vocab, in, out, scratch, gdn_control, config,
                                  do_mtp_transition ? 1 : 0));
