@@ -538,9 +538,11 @@ __global__ __launch_bounds__(kThreads, 2) void qsa_attention_kernel(
     float* svscale = reinterpret_cast<float*>(smem + SharedLayout::vscale);
     float* su_cur  = reinterpret_cast<float*>(smem + SharedLayout::u_cur);
 
-    // Programmatic dependent (pdl.cuh): everything it reads comes from earlier kernels.
-    pdl_trigger();
+    // Programmatic dependent (pdl.cuh): wait for qsa_qk_norm_rope_kv_append (and
+    // transitively w.qkv) before releasing qsa_attention_merge_kernel via pdl_trigger(),
+    // so merge can safely preload gate from qkv ahead of its own pdl_wait().
     pdl_wait();
+    pdl_trigger();
     q        = pdl_coherent(q);
     qkv      = pdl_coherent(qkv);
     selected = pdl_coherent(selected);
@@ -548,18 +550,19 @@ __global__ __launch_bounds__(kThreads, 2) void qsa_attention_kernel(
     const int thread  = static_cast<int>(threadIdx.x);
     const int warp    = thread >> 5;
     const int lane    = thread & 31;
-    const int split   = static_cast<int>(blockIdx.x);
+    const int token   = static_cast<int>(blockIdx.x);
     const int kv_head = static_cast<int>(blockIdx.y);
-    const int token   = static_cast<int>(blockIdx.z);
+    const int split   = static_cast<int>(blockIdx.z);
     const int g       = lane >> 2;
     const int c       = lane & 3;
 
     const KeyList list = make_key_list(positions[token], counts[token]);
     const std::int32_t* sel = selected + static_cast<std::int64_t>(token) * qsa::kTopBlocks;
     const int chunks        = (list.keys + kChunkKeys - 1) / kChunkKeys;
-    const int per_split     = (chunks + splits - 1) / splits;
-    const int chunk_begin   = split * per_split;
-    const int chunk_end     = min(chunks, chunk_begin + per_split);
+    const int base          = chunks / splits;
+    const int rem           = chunks % splits;
+    const int chunk_begin   = split * base + min(split, rem);
+    const int chunk_end     = chunk_begin + base + (split < rem ? 1 : 0);
     const std::int64_t unit = (static_cast<std::int64_t>(token) * qsa::kKvHeads + kv_head) * splits + split;
 
     if constexpr (Split) {
@@ -1278,23 +1281,22 @@ __global__ __launch_bounds__(kMergeThreads) void qsa_attention_merge_kernel(
     __shared__ float inv_total;
     __shared__ int active_end;
     pdl_trigger();
-    pdl_wait();
-    part_o  = pdl_coherent(part_o);
-    part_ml = pdl_coherent(part_ml);
-    qkv     = pdl_coherent(qkv);
     const int thread  = static_cast<int>(threadIdx.x);
     const int lane    = thread & 31;
     const int token   = static_cast<int>(blockIdx.x) / qsa::kHeads;
     const int head    = static_cast<int>(blockIdx.x) % qsa::kHeads;
     const int kv_head = head / qsa::kGroup;
     const int row     = head % qsa::kGroup;
-    const std::int64_t base = (static_cast<std::int64_t>(token) * qsa::kKvHeads + kv_head) * splits;
-    const float* src = part_o + (base * qsa::kGroup + row) * kD + thread;
-    // All 256 threads evaluate sigmoid(gate[d]) in parallel while warp 0 reduces part_ml,
-    // replacing 8 serial sigmoids in warp 0 at the end of the kernel (bit-identical).
+    // qkv was finalized before qsa_attention_kernel triggered PDL, so precompute
+    // sigmoid(gate[d]) while waiting for split-K partials to settle.
     const __nv_bfloat16* gate =
         qkv + static_cast<std::int64_t>(token) * qsa::kQkvLd + head * 2 * kD + kD;
     sig_gate[thread] = sigmoid(__bfloat162float(gate[thread]));
+    pdl_wait();
+    part_o  = pdl_coherent(part_o);
+    part_ml = pdl_coherent(part_ml);
+    const std::int64_t base = (static_cast<std::int64_t>(token) * qsa::kKvHeads + kv_head) * splits;
+    const float* src = part_o + (base * qsa::kGroup + row) * kD + thread;
     // Read part_ml first so we skip empty splits (avoids loading unwritten/zero part_o tiles).
     if (thread < 32) {
         float2 ml[2];
@@ -1372,7 +1374,7 @@ void launch(const QsaKvCache& cache, const __nv_bfloat16* q, const __nv_bfloat16
             int32_t tokens, int32_t splits, float* part_o, float* part_ml, __nv_bfloat16* out,
             cudaStream_t stream) {
     const KvPlanes planes{cache.k, cache.v, cache.k_scale, cache.v_scale};
-    const dim3 grid(static_cast<unsigned>(splits), qsa::kKvHeads, static_cast<unsigned>(tokens));
+    const dim3 grid(static_cast<unsigned>(tokens), qsa::kKvHeads, static_cast<unsigned>(splits));
     if (splits > 1) {
         CUDA_CHECK(pdl_launch(qsa_attention_kernel<Format, true>, grid, dim3(kThreads),
                               SharedLayout::bytes, stream, planes, q, qkv, positions, selected, counts,
@@ -1427,9 +1429,10 @@ int32_t current_device_sm_count() {
 
 int32_t qsa_attention_splits(int32_t tokens) {
     if (tokens > kSplitTokenLimit) return 1;
-    // ~2 CTAs per SM for the two KV heads: tokens * splits ~ sm_count (capped at 33).
+    // ~2 CTAs per SM for the two KV heads: tokens * splits <= sm_count (capped at 33)
+    // so T=6..8 fit in a single GPU wave without spilling tail CTAs into a 2nd wave.
     const int32_t sms  = current_device_sm_count();
-    const int32_t want = (sms + tokens - 1) / tokens;
+    const int32_t want = std::max<int32_t>(1, sms / tokens);
     return std::clamp(want, 1, kMaxSplits);
 }
 

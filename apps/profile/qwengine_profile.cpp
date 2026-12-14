@@ -157,9 +157,11 @@ void profile_step_breakdown(ModelRuntime& rt, int32_t T, int iters) {
                     k::indexer_prepare(ws.idx, io.positions, T, qw.idx_q_norm.data, qw.idx_k_norm.data,
                                        qst.ring, qst.block_keys, ws.q_idx, s);
                 });
-                us["08_qsa_score_attn_x10"] += timer.measure_us(s, [&] {
+                us["08a_qsa_indexer_x10"] += timer.measure_us(s, [&] {
                     k::indexer_score_topk(ws.q_idx, qst.block_keys, io.positions, T, st.max_blocks(),
                                           ws.score_ws, ws.score_ws_bytes, ws.selected, ws.counts, s);
+                });
+                us["08b_qsa_attn_x10"] += timer.measure_us(s, [&] {
                     k::qsa_attention(qst.kv, ws.q, ws.qkv, io.positions, ws.selected, ws.counts, T,
                                      ws.attn_ws, ws.attn_ws_bytes, ws.attn, s);
                 });
@@ -399,6 +401,7 @@ int main(int argc, char** argv) {
             else if ((a == "--loop-cd-omega" || a == "--loopcd-omega") && i + 1 < argc)
                 opt.loop_cd_omega = std::stof(argv[++i]);
             else if (a == "--pos" && i + 1 < argc) ctx_pos = std::stoi(argv[++i]);
+            else if (a == "--ctx" && i + 1 < argc) opt.max_context = std::stoi(argv[++i]);
             else if (a == "--T" && i + 1 < argc) profile_T = std::stoi(argv[++i]);
             else if (a == "--kv" && i + 1 < argc) {
                 std::string_view v = argv[++i];
@@ -413,6 +416,9 @@ int main(int argc, char** argv) {
             else throw std::invalid_argument("unknown arg: " + std::string(a));
         }
 
+        if (ctx_pos + 2048 > opt.max_context) {
+            opt.max_context = ((ctx_pos + 2048 + 4095) / 4096) * 4096;
+        }
         ModelRuntime rt(opt);
         StepRunner runner(rt, /*use_graphs=*/true, rt.options().mtp, false, rt.has_dflash());
 
