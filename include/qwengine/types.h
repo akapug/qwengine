@@ -102,6 +102,9 @@ struct EngineOptions {
     // Validation mode: BF16 copies of every FP8-row dense matrix.
     bool dense_bf16          = false;
     std::uint32_t snapshots  = 6;
+    // Optional directory for disk-backed persistent KV prefix cache (empty = disabled).
+    std::filesystem::path kv_cache_dir;
+    std::uint64_t kv_cache_max_bytes = 8ULL << 30;  // 8 GiB default cap when kv_cache_dir is set
     // Default seed for requests that do not set SamplingOverrides::seed. Unset = random per
     // request (drawn once at submit and reported in ResolvedSamplingParameters).
     std::optional<std::uint64_t> seed;

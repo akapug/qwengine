@@ -148,6 +148,14 @@ bool parse_engine_flag(std::string_view arg, const RequireValue& value, EngineOp
         options.read_threads = parse_nonnegative_int(value("--read-threads"), "read-threads");
     } else if (arg == "--snapshots") {
         options.snapshots = parse_u32(value("--snapshots"), "snapshots");
+    } else if (arg == "--kv-cache-dir") {
+        options.kv_cache_dir = value("--kv-cache-dir");
+    } else if (arg == "--kv-cache-max-gb") {
+        const std::uint64_t gb = parse_u64(value("--kv-cache-max-gb"), "kv-cache-max-gb");
+        if (gb == 0 || gb > 1024) {
+            throw std::invalid_argument("--kv-cache-max-gb must be in [1,1024]");
+        }
+        options.kv_cache_max_bytes = gb << 30;
     } else if (arg == "--device") {
         options.device = parse_nonnegative_int(value("--device"), "device");
     } else if (arg == "--chat-template") {
@@ -212,6 +220,8 @@ std::string engine_flags_usage() {
            "  --no-cuda-graph           eager decode steps\n"
            "  --read-threads N          safetensors loader threads (default 8)\n"
            "  --snapshots N             session snapshot slots (default 6)\n"
+           "  --kv-cache-dir PATH       persist KV prefix snapshots on disk across restarts (off by default)\n"
+           "  --kv-cache-max-gb N       max disk KV prefix cache size in GiB [1,1024] (default 8)\n"
            "  --device N                CUDA device (default 0)\n"
            "  --chat-template FILE      override <model-dir>/tokenizer-compat/chat_template.jinja\n";
 }

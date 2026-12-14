@@ -22,6 +22,7 @@
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <optional>
 #include <span>
@@ -80,6 +81,57 @@ public:
         std::int32_t position = 0;
     };
 
+    // Persistent disk-backed KV prefix cache configuration (opt-in via --kv-cache-dir).
+    struct DiskCacheConfig {
+        std::filesystem::path dir;
+        std::uint64_t max_bytes   = 8ULL << 30;
+        std::uint64_t fingerprint = 0;
+        std::uint8_t kv_format    = 0;
+        std::uint8_t dense_bf16   = 0;
+        std::uint8_t mtp          = 0;
+        std::uint8_t dflash       = 0;
+        std::int32_t loop_passes  = 1;
+        std::int32_t max_context  = 0;
+    };
+
+    struct DiskEntry {
+        std::uint64_t id           = 0;
+        std::filesystem::path path;
+        std::int32_t position      = 0;
+        io::NgramHistory history{};
+        std::uint64_t prefix_hash  = 0;
+        std::uint64_t snapshot_bytes = 0;
+        std::uint64_t file_bytes   = 0;
+        std::uint64_t last_use     = 0;
+        std::vector<std::int32_t> tokens;
+    };
+
+    // Enables disk-backed persistent prefix caching in `cfg.dir` and indexes any compatible
+    // existing `.qwkv` snapshots (reading headers + token prefixes only; payloads load lazily).
+    void enable_disk_cache(const DiskCacheConfig& cfg);
+    [[nodiscard]] bool disk_cache_enabled() const noexcept { return disk_enabled_; }
+    [[nodiscard]] std::size_t disk_entry_count() const noexcept { return disk_entries_.size(); }
+    [[nodiscard]] std::uint64_t disk_bytes() const noexcept { return disk_bytes_; }
+
+    // Queries disk cache for the deepest reusable prefix match against `prompt`.
+    [[nodiscard]] std::optional<BranchMatch> find_best_disk(
+        std::span<const std::int32_t> prompt) const;
+
+    // Returns true if disk cache already stores a snapshot at exact `position` matching `tokens`.
+    [[nodiscard]] bool has_disk_prefix(std::span<const std::int32_t> tokens,
+                                       std::int32_t position) const;
+
+    // Host-only serialization helpers (atomic write + LRU eviction + integrity check).
+    bool save_disk_raw(std::int32_t position, const io::NgramHistory& history,
+                       std::span<const std::int32_t> tokens,
+                       std::span<const std::uint8_t> payload);
+    bool load_disk_raw(std::uint64_t disk_id, std::int32_t& out_position,
+                       io::NgramHistory& out_history, std::vector<std::uint8_t>& out_payload);
+
+    // GPU-integrated disk save/restore using ModelRuntime::snapshot_full_to / restore_full_from.
+    bool save_disk_branch(const model::ModelRuntime& rt, std::span<const std::int32_t> seq);
+    std::int32_t restore_disk(model::ModelRuntime& rt, std::uint64_t disk_id);
+
     // Pure query: position that restore_best() would reuse for (lcp, prompt_len), or 0.
     [[nodiscard]] std::int32_t preview_live_reuse(std::size_t lcp, std::size_t prompt_len) const;
 
@@ -134,6 +186,11 @@ private:
     std::vector<Entry> entries_;
     std::vector<std::unique_ptr<PinnedHostBuffer>> free_;
     std::vector<Branch> branches_;
+    bool disk_enabled_           = false;
+    DiskCacheConfig disk_cfg_{};
+    std::uint64_t next_disk_id_  = 1;
+    std::uint64_t disk_bytes_    = 0;
+    std::vector<DiskEntry> disk_entries_;
     cudaEvent_t async_ready_ = nullptr;
     cudaEvent_t async_done_  = nullptr;
     bool pending_async_      = false;

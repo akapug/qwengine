@@ -63,3 +63,11 @@ target_link_libraries(test_kv_k4v4 PRIVATE
   qwengine_core
   CUDA::cudart)
 add_test(NAME kv_k4v4 COMMAND test_kv_k4v4)
+
+add_executable(test_kv_disk_cache test_kv_disk_cache.cpp)
+qwengine_internal_includes(test_kv_disk_cache)
+target_link_libraries(test_kv_disk_cache PRIVATE
+  qwengine_engine
+  qwengine_core
+  CUDA::cudart)
+add_test(NAME kv_disk_cache COMMAND test_kv_disk_cache)

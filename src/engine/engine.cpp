@@ -29,6 +29,7 @@
 #include <deque>
 #include <exception>
 #include <filesystem>
+#include <fstream>
 #include <future>
 #include <limits>
 #include <mutex>
@@ -174,6 +175,65 @@ void apply_spec_relaxed(kernels::SamplingConfig& sampling, const SpeculativeOpti
     }
     sampling.spec_relaxed_tau     = tau;
     sampling.spec_relaxed_entropy = ent;
+}
+
+std::uint64_t fnv1a_bytes(std::uint64_t h, const void* data, std::size_t n) noexcept {
+    const auto* p = static_cast<const std::uint8_t*>(data);
+    for (std::size_t i = 0; i < n; ++i) {
+        h ^= p[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+void hash_file_into(std::uint64_t& h, const std::filesystem::path& path) {
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs) return;
+    char buf[8192];
+    while (ifs.read(buf, sizeof(buf)) || ifs.gcount() > 0) {
+        h = fnv1a_bytes(h, buf, static_cast<std::size_t>(ifs.gcount()));
+    }
+}
+
+std::uint64_t compute_kv_cache_fingerprint(const EngineOptions& options,
+                                           const std::filesystem::path& dflash_dir,
+                                           const model::ModelRuntime& rt) {
+    std::uint64_t h = 14695981039346656037ULL;
+    const std::int32_t dims_tag[4] = {dims::kLayers, dims::kHidden, dims::kQsaLayers,
+                                      dims::kGdnLayers};
+    h = fnv1a_bytes(h, dims_tag, sizeof(dims_tag));
+    hash_file_into(h, options.model_dir / "config.json");
+    if (std::filesystem::exists(options.model_dir / "model.safetensors.index.json")) {
+        hash_file_into(h, options.model_dir / "model.safetensors.index.json");
+    } else {
+        std::error_code ec;
+        std::vector<std::pair<std::string, std::uint64_t>> shards;
+        for (const auto& e : std::filesystem::directory_iterator(options.model_dir, ec)) {
+            if (e.is_regular_file(ec) && e.path().extension() == ".safetensors") {
+                shards.emplace_back(e.path().filename().string(), e.file_size(ec));
+            }
+        }
+        std::sort(shards.begin(), shards.end());
+        for (const auto& [name, sz] : shards) {
+            h = fnv1a_bytes(h, name.data(), name.size());
+            h = fnv1a_bytes(h, &sz, sizeof(sz));
+        }
+    }
+    if (!dflash_dir.empty()) {
+        hash_file_into(h, dflash_dir / "config.json");
+    }
+    if (!options.loop_dir.empty() && rt.loop_weights().loaded()) {
+        hash_file_into(h, options.loop_dir / "config.json");
+        const std::int32_t passes = rt.state().num_loop_passes();
+        h = fnv1a_bytes(h, &passes, sizeof(passes));
+        const float omega = options.loop_cd_omega.value_or(-1.0f);
+        h = fnv1a_bytes(h, &omega, sizeof(omega));
+        const std::uint8_t ref_first = options.loop_cd_ref_first.has_value()
+                                           ? (*options.loop_cd_ref_first ? 2u : 1u)
+                                           : 0u;
+        h = fnv1a_bytes(h, &ref_first, sizeof(ref_first));
+    }
+    return h;
 }
 
 }  // namespace
@@ -459,6 +519,25 @@ void Engine::Impl::start_runtime() {
         to_mode(options.speculative.backend), max_mtp, max_look);
     sessions_ = std::make_unique<engine::SessionStore>(options.snapshots);
     sessions_->preallocate(rt_->snapshot_bytes());
+    std::filesystem::path disk_dir = options.kv_cache_dir;
+    if (disk_dir.empty()) {
+        if (const char* env = std::getenv("QWENGINE_KV_CACHE_DIR"); env != nullptr && env[0] != '\0') {
+            disk_dir = env;
+        }
+    }
+    if (!disk_dir.empty()) {
+        engine::SessionStore::DiskCacheConfig dcfg;
+        dcfg.dir         = disk_dir;
+        dcfg.max_bytes   = options.kv_cache_max_bytes;
+        dcfg.fingerprint = compute_kv_cache_fingerprint(options, dflash ? dflash_dir : std::filesystem::path{}, *rt_);
+        dcfg.kv_format   = static_cast<std::uint8_t>(options.kv_cache);
+        dcfg.dense_bf16  = options.dense_bf16 ? 1u : 0u;
+        dcfg.mtp         = mtp ? 1u : 0u;
+        dcfg.dflash      = dflash ? 1u : 0u;
+        dcfg.loop_passes = rt_->state().num_loop_passes();
+        dcfg.max_context = static_cast<std::int32_t>(options.max_context);
+        sessions_->enable_disk_cache(dcfg);
+    }
 
     const auto& ws = rt_->weights().stats();
     std::lock_guard lock(mu);
@@ -613,22 +692,31 @@ void Engine::Impl::process(RequestState& rq) {
     apply_spec_relaxed(sampling, options.speculative);
     runner_->set_sampling(sampling);
 
-    // Session reuse (live linear snapshots + multi-branch LRU prefix cache).
+    // Session reuse (live linear snapshots + multi-branch RAM + optional disk prefix cache).
     std::int32_t reused = 0;
     try {
         if (rq.prompt.allow_prefix_reuse && rq.options.execution.allow_prefix_reuse) {
-            const std::size_t lcp         = engine::common_prefix(seq_, prompt);
-            const std::int32_t live_pos   = sessions_->preview_live_reuse(lcp, prompt.size());
-            const auto branch_match       = sessions_->find_best_branch(prompt);
-            const bool use_branch         = branch_match.has_value() && branch_match->position > live_pos;
-            const std::uint64_t keep_id   = use_branch ? branch_match->id : 0;
+            const std::size_t lcp       = engine::common_prefix(seq_, prompt);
+            const std::int32_t live_pos = sessions_->preview_live_reuse(lcp, prompt.size());
+            const auto branch_match     = sessions_->find_best_branch(prompt);
+            const auto disk_match       = sessions_->find_best_disk(prompt);
+            const std::int32_t ram_pos  = branch_match ? branch_match->position : 0;
+            const std::int32_t disk_pos = disk_match ? disk_match->position : 0;
+            const bool use_disk         = disk_pos > live_pos && disk_pos > ram_pos;
+            const bool use_branch       = !use_disk && ram_pos > live_pos;
+            const std::uint64_t keep_id = use_branch ? branch_match->id : 0;
             // Park the current live session before rewinding/resetting it on a diverging request.
-            if (!seq_.empty() && rt_->position() > 0 && (use_branch || live_pos < rt_->position())) {
+            if (!seq_.empty() && rt_->position() > 0 &&
+                (use_disk || use_branch || live_pos < rt_->position())) {
                 sessions_->park_branch(*rt_, seq_, keep_id);
             }
-            if (use_branch) {
+            if (use_disk) {
+                reused = sessions_->restore_disk(*rt_, disk_match->id);
+            }
+            if (reused == 0 && (use_branch || (use_disk && ram_pos > live_pos))) {
                 reused = sessions_->restore_branch(*rt_, branch_match->id);
-            } else {
+            }
+            if (reused == 0) {
                 reused = sessions_->restore_best(*rt_, lcp, prompt.size());
             }
         }
@@ -705,6 +793,9 @@ void Engine::Impl::process(RequestState& rq) {
     };
 
     text::OutputDecision decision;
+    std::int32_t prompt_disk_pos = 0;
+    io::NgramHistory prompt_disk_hist{};
+    std::vector<std::uint8_t> prompt_disk_payload;
     try {
         // Prefill.
         const auto t_prefill = Clock::now();
@@ -726,9 +817,29 @@ void Engine::Impl::process(RequestState& rq) {
             push_progress(position);
             if (rq.cancelled.load() && position < n) throw PrefillCancelled{position};
         };
+        const bool capture_prompt_disk =
+            sessions_->disk_cache_enabled() && rq.prompt.allow_prefix_reuse &&
+            rq.options.execution.allow_prefix_reuse && (n - 1) >= 256 && reused < (n - 1) &&
+            !sessions_->has_disk_prefix(prompt, n - 1);
         try {
-            rt_->prefill(std::span<const std::int32_t>(prompt).subspan(std::size_t(reused)),
-                         &hooks);
+            if (capture_prompt_disk) {
+                const auto prefix_span =
+                    std::span<const std::int32_t>(prompt).subspan(std::size_t(reused),
+                                                                  std::size_t((n - 1) - reused));
+                rt_->prefill(prefix_span, &hooks, prompt[std::size_t(n - 1)]);
+                const std::size_t snap_sz = rt_->full_snapshot_bytes(n - 1);
+                if (snap_sz > 0) {
+                    prompt_disk_payload.resize(snap_sz);
+                    rt_->snapshot_full_to(prompt_disk_payload.data(), n - 1);
+                    prompt_disk_pos  = n - 1;
+                    prompt_disk_hist = rt_->ngram_history();
+                }
+                rt_->prefill(std::span<const std::int32_t>(prompt).subspan(std::size_t(n - 1), 1),
+                             &hooks);
+            } else {
+                rt_->prefill(std::span<const std::int32_t>(prompt).subspan(std::size_t(reused)),
+                             &hooks);
+            }
         } catch (const PrefillCancelled& cancelled) {
             seq_.resize(std::size_t(cancelled.position) + 1);
             sessions_->drop_above(cancelled.position);
@@ -919,6 +1030,17 @@ void Engine::Impl::process(RequestState& rq) {
         rq.preparation.seconds + seconds_between(rq.submitted, Clock::now());
     publish_stats();
     rq.finish(std::move(result));
+
+    // Persist KV prefix snapshots to disk AFTER delivering the complete reply (zero decode cost).
+    if (sessions_->disk_cache_enabled() && rq.prompt.allow_prefix_reuse &&
+        rq.options.execution.allow_prefix_reuse) {
+        if (!prompt_disk_payload.empty()) {
+            sessions_->save_disk_raw(prompt_disk_pos, prompt_disk_hist, prompt, prompt_disk_payload);
+        }
+        if (!rq.cancelled.load() && rt_->position() >= n + 256) {
+            sessions_->save_disk_branch(*rt_, seq_);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
