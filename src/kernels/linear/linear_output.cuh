@@ -135,6 +135,16 @@ struct OutSwiGlu {
                                                float up) const {
         data[static_cast<std::int64_t>(token) * ld + row] = __float2bfloat16_rn(silu(gate) * up);
     }
+    __device__ __forceinline__ void store_pair8(std::int32_t row, std::int32_t token,
+                                                const float (&gate)[8],
+                                                const float (&up)[8]) const {
+        float s[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) s[i] = silu(gate[i]) * up[i];
+        const uint4 packed = make_uint4(pack_bf16x2(s[0], s[1]), pack_bf16x2(s[2], s[3]),
+                                        pack_bf16x2(s[4], s[5]), pack_bf16x2(s[6], s[7]));
+        store_vec(data + static_cast<std::int64_t>(token) * ld + row, packed);
+    }
 };
 
 // y[t][row] = sigmoid(gate_logit[t * stride]) * v (FP32).
@@ -261,8 +271,12 @@ __device__ __forceinline__ void emit_rows8(const Output& output, std::int32_t ro
                                            std::int32_t token, const float (&v)[8],
                                            const float (&paired)[8]) {
     if constexpr (PairRows) {
+        if constexpr (requires { output.store_pair8(row, token, v, paired); }) {
+            output.store_pair8(row, token, v, paired);
+        } else {
 #pragma unroll
-        for (int i = 0; i < 8; ++i) output.store_pair(row + i, token, v[i], paired[i]);
+            for (int i = 0; i < 8; ++i) output.store_pair(row + i, token, v[i], paired[i]);
+        }
     } else if constexpr (output_row_group<Output>() == 4) {
         output.store_group8(row, token, v);
     } else if constexpr (output_has_store8<Output>()) {

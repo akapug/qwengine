@@ -305,133 +305,191 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
         } else if constexpr (Mode == Fp8MmaMode::Int8Block64) {
             static_assert((Schedule::kBlockK % 64) == 0);
             constexpr int kSubBlocks = Schedule::kBlockK / 64;
-            const int acc_lane_row   = lane >> 2;
-            unsigned a_fragments[2][Schedule::kMmaTokens][4];
-            unsigned b_fragments[2][Schedule::kMmaRows][2];
-            load_fragments(0, a_fragments[0], b_fragments[0]);
+            constexpr int kRowGrp =
+                (Schedule::kMmaRows >= 2 && (Schedule::kMmaRows % 2) == 0) ? 2 : 1;
+            const int acc_lane_row = lane >> 2;
+            auto load_a = [&](int k_step, unsigned(&a_frag)[Schedule::kMmaTokens][4]) {
+#pragma unroll
+                for (int mma_token = 0; mma_token < Schedule::kMmaTokens; ++mma_token) {
+                    const int row =
+                        warp_token * Schedule::kWarpTokens + mma_token * 16 + a_row_offset;
+                    const int logical_byte  = k_step * 32 + a_column_byte;
+                    const int physical_byte = fp8_mma_shared_byte<Schedule>(row, logical_byte);
+                    ldmatrix_x4(
+                        a_frag[mma_token][0], a_frag[mma_token][1], a_frag[mma_token][2],
+                        a_frag[mma_token][3],
+                        smem_addr(activation_shared + stage * BM * BK + row * BK + physical_byte));
+                }
+            };
+            auto load_b = [&](int k_step, int mma_row, unsigned(&b_frag)[2]) {
+                const int row           = warp_row * Schedule::kWarpRows + mma_row * 8 + b_row_offset;
+                const int logical_byte  = k_step * 32 + b_column_byte;
+                const int physical_byte = fp8_mma_shared_byte<Schedule>(row, logical_byte);
+                ldmatrix_x2(b_frag[0], b_frag[1],
+                            smem_addr(weight_shared + stage * BN * BK + row * BK + physical_byte));
+            };
 #pragma unroll
             for (int sb = 0; sb < kSubBlocks; ++sb) {
                 const std::int64_t sb_off =
                     static_cast<std::int64_t>(k_tile * kSubBlocks + sb) * tokens;
-                float sc0[Schedule::kMmaTokens];
-                float sc1[Schedule::kMmaTokens];
+                float s0[Schedule::kMmaTokens];
+                float s1[Schedule::kMmaTokens];
 #pragma unroll
                 for (int mma_token = 0; mma_token < Schedule::kMmaTokens; ++mma_token) {
                     const int tok0 = token_begin + warp_token * Schedule::kWarpTokens +
                                      mma_token * 16 + acc_lane_row;
                     const int tok1 = tok0 + 8;
-                    sc0[mma_token] = (FullTokens || tok0 < tokens)
+                    s0[mma_token]  = (FullTokens || tok0 < tokens)
                                          ? activation_scales[sb_off + tok0]
                                          : 0.0F;
-                    sc1[mma_token] = (FullTokens || tok1 < tokens)
+                    s1[mma_token]  = (FullTokens || tok1 < tokens)
                                          ? activation_scales[sb_off + tok1]
                                          : 0.0F;
                 }
-                int sub[Schedule::kMmaTokens][Schedule::kMmaRows][4] = {};
+                unsigned a_sb[2][Schedule::kMmaTokens][4];
+                load_a(sb * 2 + 0, a_sb[0]);
+                load_a(sb * 2 + 1, a_sb[1]);
 #pragma unroll
-                for (int ks = 0; ks < 2; ++ks) {
-                    const int k_step = sb * 2 + ks;
-                    const int slot   = k_step & 1;
-                    if (k_step + 1 < Schedule::kMmaK) {
-                        load_fragments(k_step + 1, a_fragments[slot ^ 1], b_fragments[slot ^ 1]);
+                for (int rg = 0; rg < Schedule::kMmaRows; rg += kRowGrp) {
+                    int sub[Schedule::kMmaTokens][kRowGrp][4] = {};
+                    unsigned b_frag[2][kRowGrp][2];
+#pragma unroll
+                    for (int r = 0; r < kRowGrp; ++r) {
+                        load_b(sb * 2 + 0, rg + r, b_frag[0][r]);
+                    }
+#pragma unroll
+                    for (int ks = 0; ks < 2; ++ks) {
+                        if (ks == 0) {
+#pragma unroll
+                            for (int r = 0; r < kRowGrp; ++r) {
+                                load_b(sb * 2 + 1, rg + r, b_frag[1][r]);
+                            }
+                        }
+#pragma unroll
+                        for (int mma_token = 0; mma_token < Schedule::kMmaTokens; ++mma_token) {
+#pragma unroll
+                            for (int r = 0; r < kRowGrp; ++r) {
+                                mma_s8(sub[mma_token][r][0], sub[mma_token][r][1],
+                                       sub[mma_token][r][2], sub[mma_token][r][3],
+                                       a_sb[ks][mma_token][0], a_sb[ks][mma_token][1],
+                                       a_sb[ks][mma_token][2], a_sb[ks][mma_token][3],
+                                       b_frag[ks][r][0], b_frag[ks][r][1]);
+                            }
+                        }
                     }
 #pragma unroll
                     for (int mma_token = 0; mma_token < Schedule::kMmaTokens; ++mma_token) {
 #pragma unroll
-                        for (int mma_row = 0; mma_row < Schedule::kMmaRows; ++mma_row) {
-                            mma_s8(sub[mma_token][mma_row][0], sub[mma_token][mma_row][1],
-                                   sub[mma_token][mma_row][2], sub[mma_token][mma_row][3],
-                                   a_fragments[slot][mma_token][0], a_fragments[slot][mma_token][1],
-                                   a_fragments[slot][mma_token][2], a_fragments[slot][mma_token][3],
-                                   b_fragments[slot][mma_row][0], b_fragments[slot][mma_row][1]);
+                        for (int r = 0; r < kRowGrp; ++r) {
+                            accumulators[mma_token][rg + r][0] =
+                                fmaf(__int2float_rn(sub[mma_token][r][0]), s0[mma_token],
+                                     accumulators[mma_token][rg + r][0]);
+                            accumulators[mma_token][rg + r][1] =
+                                fmaf(__int2float_rn(sub[mma_token][r][1]), s0[mma_token],
+                                     accumulators[mma_token][rg + r][1]);
+                            accumulators[mma_token][rg + r][2] =
+                                fmaf(__int2float_rn(sub[mma_token][r][2]), s1[mma_token],
+                                     accumulators[mma_token][rg + r][2]);
+                            accumulators[mma_token][rg + r][3] =
+                                fmaf(__int2float_rn(sub[mma_token][r][3]), s1[mma_token],
+                                     accumulators[mma_token][rg + r][3]);
                         }
-                    }
-                }
-#pragma unroll
-                for (int mma_token = 0; mma_token < Schedule::kMmaTokens; ++mma_token) {
-                    const float s0 = sc0[mma_token];
-                    const float s1 = sc1[mma_token];
-#pragma unroll
-                    for (int mma_row = 0; mma_row < Schedule::kMmaRows; ++mma_row) {
-                        accumulators[mma_token][mma_row][0] =
-                            fmaf(__int2float_rn(sub[mma_token][mma_row][0]), s0,
-                                 accumulators[mma_token][mma_row][0]);
-                        accumulators[mma_token][mma_row][1] =
-                            fmaf(__int2float_rn(sub[mma_token][mma_row][1]), s0,
-                                 accumulators[mma_token][mma_row][1]);
-                        accumulators[mma_token][mma_row][2] =
-                            fmaf(__int2float_rn(sub[mma_token][mma_row][2]), s1,
-                                 accumulators[mma_token][mma_row][2]);
-                        accumulators[mma_token][mma_row][3] =
-                            fmaf(__int2float_rn(sub[mma_token][mma_row][3]), s1,
-                                 accumulators[mma_token][mma_row][3]);
                     }
                 }
             }
         } else if constexpr (Mode == Fp8MmaMode::Fp8Block64) {
             constexpr int kBlockSize = 64;
             static_assert((Schedule::kBlockK % kBlockSize) == 0);
-            constexpr int kSubBlocks   = Schedule::kBlockK / kBlockSize;
-            constexpr int kStepsPerSub = kBlockSize / 32;
-            const int acc_lane_row     = lane >> 2;
-            unsigned a_fragments[2][Schedule::kMmaTokens][4];
-            unsigned b_fragments[2][Schedule::kMmaRows][2];
-            load_fragments(0, a_fragments[0], b_fragments[0]);
+            constexpr int kSubBlocks = Schedule::kBlockK / kBlockSize;
+            constexpr int kRowGrp =
+                (Schedule::kMmaRows >= 2 && (Schedule::kMmaRows % 2) == 0) ? 2 : 1;
+            const int acc_lane_row = lane >> 2;
+            auto load_a = [&](int k_step, unsigned(&a_frag)[Schedule::kMmaTokens][4]) {
+#pragma unroll
+                for (int mma_token = 0; mma_token < Schedule::kMmaTokens; ++mma_token) {
+                    const int row =
+                        warp_token * Schedule::kWarpTokens + mma_token * 16 + a_row_offset;
+                    const int logical_byte  = k_step * 32 + a_column_byte;
+                    const int physical_byte = fp8_mma_shared_byte<Schedule>(row, logical_byte);
+                    ldmatrix_x4(
+                        a_frag[mma_token][0], a_frag[mma_token][1], a_frag[mma_token][2],
+                        a_frag[mma_token][3],
+                        smem_addr(activation_shared + stage * BM * BK + row * BK + physical_byte));
+                }
+            };
+            auto load_b = [&](int k_step, int mma_row, unsigned(&b_frag)[2]) {
+                const int row           = warp_row * Schedule::kWarpRows + mma_row * 8 + b_row_offset;
+                const int logical_byte  = k_step * 32 + b_column_byte;
+                const int physical_byte = fp8_mma_shared_byte<Schedule>(row, logical_byte);
+                ldmatrix_x2(b_frag[0], b_frag[1],
+                            smem_addr(weight_shared + stage * BN * BK + row * BK + physical_byte));
+            };
 #pragma unroll
             for (int sb = 0; sb < kSubBlocks; ++sb) {
                 const std::int64_t sb_off =
                     static_cast<std::int64_t>(k_tile * kSubBlocks + sb) * tokens;
-                float sc0[Schedule::kMmaTokens];
-                float sc1[Schedule::kMmaTokens];
+                float s0[Schedule::kMmaTokens];
+                float s1[Schedule::kMmaTokens];
 #pragma unroll
                 for (int mma_token = 0; mma_token < Schedule::kMmaTokens; ++mma_token) {
                     const int tok0 = token_begin + warp_token * Schedule::kWarpTokens +
                                      mma_token * 16 + acc_lane_row;
                     const int tok1 = tok0 + 8;
-                    sc0[mma_token] = (FullTokens || tok0 < tokens)
+                    s0[mma_token]  = (FullTokens || tok0 < tokens)
                                          ? activation_scales[sb_off + tok0]
                                          : 0.0F;
-                    sc1[mma_token] = (FullTokens || tok1 < tokens)
+                    s1[mma_token]  = (FullTokens || tok1 < tokens)
                                          ? activation_scales[sb_off + tok1]
                                          : 0.0F;
                 }
-                float sub[Schedule::kMmaTokens][Schedule::kMmaRows][4] = {};
+                unsigned a_sb[2][Schedule::kMmaTokens][4];
+                load_a(sb * 2 + 0, a_sb[0]);
+                load_a(sb * 2 + 1, a_sb[1]);
 #pragma unroll
-                for (int ks = 0; ks < kStepsPerSub; ++ks) {
-                    const int k_step = sb * kStepsPerSub + ks;
-                    const int slot   = k_step & 1;
-                    if (k_step + 1 < Schedule::kMmaK) {
-                        load_fragments(k_step + 1, a_fragments[slot ^ 1], b_fragments[slot ^ 1]);
+                for (int rg = 0; rg < Schedule::kMmaRows; rg += kRowGrp) {
+                    float sub[Schedule::kMmaTokens][kRowGrp][4] = {};
+                    unsigned b_frag[2][kRowGrp][2];
+#pragma unroll
+                    for (int r = 0; r < kRowGrp; ++r) {
+                        load_b(sb * 2 + 0, rg + r, b_frag[0][r]);
+                    }
+#pragma unroll
+                    for (int ks = 0; ks < 2; ++ks) {
+                        if (ks == 0) {
+#pragma unroll
+                            for (int r = 0; r < kRowGrp; ++r) {
+                                load_b(sb * 2 + 1, rg + r, b_frag[1][r]);
+                            }
+                        }
+#pragma unroll
+                        for (int mma_token = 0; mma_token < Schedule::kMmaTokens; ++mma_token) {
+#pragma unroll
+                            for (int r = 0; r < kRowGrp; ++r) {
+                                mma_fp8_e4m3(sub[mma_token][r][0], sub[mma_token][r][1],
+                                             sub[mma_token][r][2], sub[mma_token][r][3],
+                                             a_sb[ks][mma_token][0], a_sb[ks][mma_token][1],
+                                             a_sb[ks][mma_token][2], a_sb[ks][mma_token][3],
+                                             b_frag[ks][r][0], b_frag[ks][r][1]);
+                            }
+                        }
                     }
 #pragma unroll
                     for (int mma_token = 0; mma_token < Schedule::kMmaTokens; ++mma_token) {
 #pragma unroll
-                        for (int mma_row = 0; mma_row < Schedule::kMmaRows; ++mma_row) {
-                            mma_fp8_e4m3(sub[mma_token][mma_row][0], sub[mma_token][mma_row][1],
-                                         sub[mma_token][mma_row][2], sub[mma_token][mma_row][3],
-                                         a_fragments[slot][mma_token][0],
-                                         a_fragments[slot][mma_token][1],
-                                         a_fragments[slot][mma_token][2],
-                                         a_fragments[slot][mma_token][3],
-                                         b_fragments[slot][mma_row][0],
-                                         b_fragments[slot][mma_row][1]);
+                        for (int r = 0; r < kRowGrp; ++r) {
+                            accumulators[mma_token][rg + r][0] =
+                                fmaf(sub[mma_token][r][0], s0[mma_token],
+                                     accumulators[mma_token][rg + r][0]);
+                            accumulators[mma_token][rg + r][1] =
+                                fmaf(sub[mma_token][r][1], s0[mma_token],
+                                     accumulators[mma_token][rg + r][1]);
+                            accumulators[mma_token][rg + r][2] =
+                                fmaf(sub[mma_token][r][2], s1[mma_token],
+                                     accumulators[mma_token][rg + r][2]);
+                            accumulators[mma_token][rg + r][3] =
+                                fmaf(sub[mma_token][r][3], s1[mma_token],
+                                     accumulators[mma_token][rg + r][3]);
                         }
-                    }
-                }
-#pragma unroll
-                for (int mma_token = 0; mma_token < Schedule::kMmaTokens; ++mma_token) {
-                    const float s0 = sc0[mma_token];
-                    const float s1 = sc1[mma_token];
-#pragma unroll
-                    for (int mma_row = 0; mma_row < Schedule::kMmaRows; ++mma_row) {
-                        accumulators[mma_token][mma_row][0] =
-                            fmaf(sub[mma_token][mma_row][0], s0, accumulators[mma_token][mma_row][0]);
-                        accumulators[mma_token][mma_row][1] =
-                            fmaf(sub[mma_token][mma_row][1], s0, accumulators[mma_token][mma_row][1]);
-                        accumulators[mma_token][mma_row][2] =
-                            fmaf(sub[mma_token][mma_row][2], s1, accumulators[mma_token][mma_row][2]);
-                        accumulators[mma_token][mma_row][3] =
-                            fmaf(sub[mma_token][mma_row][3], s1, accumulators[mma_token][mma_row][3]);
                     }
                 }
             }
