@@ -11,8 +11,10 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -287,18 +289,55 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
     auto* d_base   = static_cast<std::uint8_t*>(w.dense_.p);
     auto* d16_base = static_cast<std::uint8_t*>(w.bf16_.p);
 
-    // 1. Upload + quantize dense weights (chunked staging <= 160 MiB peak temp VRAM).
+    // 1. Upload + quantize dense weights using two 128 MiB ping-pong pinned host buffers filled
+    //    in parallel by `nthreads` workers while the GPU asynchronously H2Ds & quantizes the
+    //    previous batch (<= 128 MiB temp VRAM, zero per-tensor cudaStreamSynchronize stalls).
+    const int nthreads = std::clamp(options.read_threads, 1, 16);
     constexpr std::int32_t kMaxChunkRows = 32768;
     constexpr std::size_t kStageElems    = std::size_t(kMaxChunkRows) * std::size_t(kHidden);  // 128 MiB BF16
-    DeviceBuffer d_stage(kStageElems * sizeof(__nv_bfloat16));
-    PinnedHostBuffer h_stage(kStageElems * sizeof(__nv_bfloat16));
-    std::vector<std::uint16_t> tmp_host;
-    std::vector<float> tmp_f32;
+    constexpr std::size_t kStageBytes    = kStageElems * sizeof(__nv_bfloat16);
+    DeviceBuffer d_stage(kStageBytes);
+    PinnedHostBuffer h_stage_buf[2] = {PinnedHostBuffer(kStageBytes), PinnedHostBuffer(kStageBytes)};
+    cudaEvent_t stage_done[2]       = {nullptr, nullptr};
+    CUDA_CHECK(cudaEventCreateWithFlags(&stage_done[0], cudaEventDisableTiming));
+    CUDA_CHECK(cudaEventCreateWithFlags(&stage_done[1], cudaEventDisableTiming));
+    struct EventGuard {
+        cudaEvent_t* ev;
+        ~EventGuard() {
+            if (ev[0]) cudaEventDestroy(ev[0]);
+            if (ev[1]) cudaEventDestroy(ev[1]);
+        }
+    } stage_ev_guard{stage_done};
 
-    std::uint64_t bytes_read = 0;
-    std::uint64_t h2d_bytes  = 0;
+    static const bool dense_int8_cfg = [] {
+        const char* v = std::getenv("QWENGINE_DENSE_INT8");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    static const bool dense_h64_cfg = [] {
+        const char* v = std::getenv("QWENGINE_DENSE_INT8_H64");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
 
-    for (const auto& it : plan) {
+    struct DenseChunk {
+        std::size_t plan_idx  = 0;
+        std::int32_t row0     = 0;
+        std::int32_t rows     = 0;
+        std::size_t h_off     = 0;
+        std::size_t bytes     = 0;
+        bool use_int8         = false;
+        bool use_h64          = false;
+    };
+    struct DenseBatch {
+        std::vector<DenseChunk> chunks;
+        std::size_t used = 0;
+    };
+
+    std::vector<DenseBatch> batches;
+    batches.emplace_back();
+    for (std::size_t pi = 0; pi < plan.size(); ++pi) {
+        const DensePlanItem& it = plan[pi];
+        bool use_int8           = false;
+        bool use_h64            = false;
         if (it.kind == DenseKind::Fp8Row) {
             auto* dst   = static_cast<Fp8Weight*>(it.target_ptr);
             dst->codes  = d_base + it.data_off;
@@ -306,113 +345,178 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
             dst->bf16   = options.dense_bf16
                               ? reinterpret_cast<const __nv_bfloat16*>(d16_base + it.bf16_off)
                               : nullptr;
-            // Default to FP8 dense weights for fastest decode on sm_89+ (RTX 4090/5090);
-            // set QWENGINE_DENSE_INT8=1 for H64 INT8 A8W8 (up to 31K tok/s prefill + tighter KLD).
-            static const bool dense_int8_cfg = [] {
-                const char* v = std::getenv("QWENGINE_DENSE_INT8");
-                return v != nullptr && std::atoi(v) != 0;
-            }();
-            static const bool dense_h64_cfg = [] {
-                const char* v = std::getenv("QWENGINE_DENSE_INT8_H64");
-                return v == nullptr || std::atoi(v) != 0;
-            }();
-            const bool use_int8 = dense_int8_cfg && it.n != kVocab && it.n != 32768 && (it.k % 64) == 0;
-            const bool use_h64  = use_int8 && dense_h64_cfg;
+            use_int8    = dense_int8_cfg && it.n != kVocab && it.n != 32768 && (it.k % 64) == 0;
+            use_h64     = use_int8 && dense_h64_cfg;
             dst->n       = it.n;
             dst->k       = it.k;
             dst->is_int8 = use_int8;
             dst->is_h64  = use_h64;
-
-            const std::int64_t total_elems = std::int64_t(it.n) * it.k;
-            tmp_host.resize(std::size_t(total_elems));
-            read_bf16_concat(model, it.srcs, total_elems, tmp_host.data(), bytes_read);
-
-            if (it.grup_permute) {
-                // [4, H, 256] -> permute(1, 0, 2) -> [H, 4, 256] = [8192, 256]
-                std::vector<std::uint16_t> perm(tmp_host.size());
-                for (int s = 0; s < kStreams; ++s) {
-                    for (int d = 0; d < kHidden; ++d) {
-                        const std::size_t src_row = std::size_t(s) * kHidden + std::size_t(d);
-                        const std::size_t dst_row = std::size_t(d) * kStreams + std::size_t(s);
-                        std::memcpy(perm.data() + dst_row * kGrLowRank,
-                                    tmp_host.data() + src_row * kGrLowRank,
-                                    std::size_t(kGrLowRank) * sizeof(std::uint16_t));
-                    }
-                }
-                tmp_host.swap(perm);
-            }
-
-            const std::int32_t chunk_rows =
-                std::max<std::int32_t>(1, static_cast<std::int32_t>(kStageElems / std::size_t(it.k)));
-            for (std::int32_t r0 = 0; r0 < it.n; r0 += chunk_rows) {
-                const std::int32_t rows = std::min(chunk_rows, it.n - r0);
-                const std::size_t nb    = std::size_t(rows) * std::size_t(it.k) * sizeof(std::uint16_t);
-                std::memcpy(h_stage.data(), tmp_host.data() + std::size_t(r0) * std::size_t(it.k), nb);
-                CUDA_CHECK(cudaMemcpyAsync(d_stage.p, h_stage.data(), nb, cudaMemcpyHostToDevice, stream));
-                h2d_bytes += nb;
-                if (options.dense_bf16) {
-                    CUDA_CHECK(cudaMemcpyAsync(
-                        d16_base + it.bf16_off + std::size_t(r0) * std::size_t(it.k) * 2, d_stage.p,
-                        nb, cudaMemcpyDeviceToDevice, stream));
-                }
-                if (use_h64) {
-                    kernels::quantize_bf16_to_int8_h64_row(
-                        static_cast<const __nv_bfloat16*>(d_stage.p), rows, it.k,
-                        d_base + it.data_off + std::size_t(r0) * std::size_t(it.k),
-                        reinterpret_cast<__nv_bfloat16*>(d_base + it.scale_off) + r0, stream);
-                } else if (use_int8) {
-                    kernels::quantize_bf16_to_int8_row(
-                        static_cast<const __nv_bfloat16*>(d_stage.p), rows, it.k,
-                        d_base + it.data_off + std::size_t(r0) * std::size_t(it.k),
-                        reinterpret_cast<__nv_bfloat16*>(d_base + it.scale_off) + r0, stream);
-                } else {
-                    kernels::quantize_bf16_to_fp8_row(
-                        static_cast<const __nv_bfloat16*>(d_stage.p), rows, it.k,
-                        d_base + it.data_off + std::size_t(r0) * std::size_t(it.k),
-                        reinterpret_cast<__nv_bfloat16*>(d_base + it.scale_off) + r0, stream);
-                }
-                CUDA_CHECK(cudaStreamSynchronize(stream));
-            }
         } else if (it.kind == DenseKind::Bf16) {
             auto* dst = static_cast<Bf16Weight*>(it.target_ptr);
             dst->data = reinterpret_cast<const __nv_bfloat16*>(d_base + it.data_off);
             dst->n    = it.n;
             dst->k    = it.k;
-            const std::int64_t src_elems = std::int64_t(it.src_n) * it.k;
-            const std::int64_t elems     = std::int64_t(it.n) * it.k;
-            const std::size_t nb         = std::size_t(elems) * sizeof(std::uint16_t);
-            tmp_host.resize(std::size_t(elems));
-            read_bf16_concat(model, it.srcs, src_elems, tmp_host.data(), bytes_read);
-            if (elems > src_elems) {
-                std::fill(tmp_host.begin() + src_elems, tmp_host.end(), std::uint16_t{0});
-            }
-            CUDA_CHECK(cudaMemcpyAsync(d_base + it.data_off, tmp_host.data(), nb,
-                                       cudaMemcpyHostToDevice, stream));
-            CUDA_CHECK(cudaStreamSynchronize(stream));
-            h2d_bytes += nb;
         } else {
             auto* dst  = static_cast<F32Weight*>(it.target_ptr);
             dst->data  = reinterpret_cast<const float*>(d_base + it.data_off);
             dst->count = it.n;
-            tmp_host.resize(std::size_t(it.n));
-            read_bf16_concat(model, it.srcs, it.n, tmp_host.data(), bytes_read);
-            tmp_f32.resize(std::size_t(it.n));
-            const float bias = (it.kind == DenseKind::F32OnePlus) ? 1.0f : 0.0f;
-            for (std::int32_t i = 0; i < it.n; ++i) {
-                tmp_f32[std::size_t(i)] = bias + bf16_to_f32(tmp_host[std::size_t(i)]);
+        }
+
+        const std::int32_t max_rows =
+            (it.kind == DenseKind::Fp8Row)
+                ? std::max<std::int32_t>(1, static_cast<std::int32_t>(kStageElems / std::size_t(it.k)))
+                : it.n;
+        const std::size_t row_bytes =
+            (it.kind == DenseKind::F32 || it.kind == DenseKind::F32OnePlus)
+                ? sizeof(float)
+                : std::size_t(it.k) * sizeof(std::uint16_t);
+        for (std::int32_t r0 = 0; r0 < it.n; r0 += max_rows) {
+            const std::int32_t rows = std::min(max_rows, it.n - r0);
+            const std::size_t nb    = std::size_t(rows) * row_bytes;
+            const std::size_t aligned_nb = align_up_u64(nb);
+            if (batches.back().used + aligned_nb > kStageBytes && !batches.back().chunks.empty()) {
+                batches.emplace_back();
             }
-            const std::size_t nb = std::size_t(it.n) * sizeof(float);
-            CUDA_CHECK(cudaMemcpyAsync(d_base + it.data_off, tmp_f32.data(), nb,
-                                       cudaMemcpyHostToDevice, stream));
-            CUDA_CHECK(cudaStreamSynchronize(stream));
-            h2d_bytes += nb;
+            DenseBatch& cur = batches.back();
+            cur.chunks.push_back(DenseChunk{pi, r0, rows, cur.used, nb, use_int8, use_h64});
+            cur.used += aligned_nb;
         }
     }
-    tmp_host.clear();
-    tmp_host.shrink_to_fit();
-    tmp_f32.clear();
-    tmp_f32.shrink_to_fit();
 
+    std::uint64_t bytes_read = 0;
+    std::uint64_t h2d_bytes  = 0;
+
+    for (std::size_t bi = 0; bi < batches.size(); ++bi) {
+        const int slot = static_cast<int>(bi & 1);
+        if (bi >= 2) CUDA_CHECK(cudaEventSynchronize(stage_done[slot]));
+        auto* h_buf             = static_cast<std::uint8_t*>(h_stage_buf[slot].data());
+        const DenseBatch& batch = batches[bi];
+
+        std::atomic<std::size_t> next_c{0};
+        std::atomic<std::uint64_t> batch_read{0};
+        std::exception_ptr err;
+        std::mutex err_mu;
+
+        auto read_chunk = [&](const DenseChunk& ch, std::vector<std::uint16_t>& scratch,
+                              std::uint64_t& local_bytes) {
+            const DensePlanItem& it = plan[ch.plan_idx];
+            if (it.kind == DenseKind::Fp8Row) {
+                auto* dst16 = reinterpret_cast<std::uint16_t*>(h_buf + ch.h_off);
+                if (it.grup_permute) {
+                    const std::int64_t total_elems = std::int64_t(it.n) * it.k;
+                    scratch.resize(std::size_t(total_elems));
+                    read_bf16_concat(model, it.srcs, total_elems, scratch.data(), local_bytes);
+                    for (int s = 0; s < kStreams; ++s) {
+                        for (int d = 0; d < kHidden; ++d) {
+                            const std::size_t src_row = std::size_t(s) * kHidden + std::size_t(d);
+                            const std::size_t dst_row = std::size_t(d) * kStreams + std::size_t(s);
+                            std::memcpy(dst16 + dst_row * kGrLowRank,
+                                        scratch.data() + src_row * kGrLowRank,
+                                        std::size_t(kGrLowRank) * sizeof(std::uint16_t));
+                        }
+                    }
+                } else if (it.srcs.size() == 1 && (ch.row0 > 0 || ch.rows < it.n)) {
+                    const auto ref = model.at(it.srcs.front());
+                    if (ref->dtype != "BF16") {
+                        throw std::runtime_error("weights: expected BF16 for " + it.srcs.front());
+                    }
+                    const std::size_t byte_off =
+                        std::size_t(ch.row0) * std::size_t(it.k) * sizeof(std::uint16_t);
+                    ref.file->read_range(ref->offset + byte_off, ch.bytes, dst16);
+                    local_bytes += ch.bytes;
+                } else {
+                    read_bf16_concat(model, it.srcs, std::int64_t(ch.rows) * it.k, dst16,
+                                     local_bytes);
+                }
+            } else if (it.kind == DenseKind::Bf16) {
+                auto* dst16 = reinterpret_cast<std::uint16_t*>(h_buf + ch.h_off);
+                const std::int64_t src_elems = std::int64_t(it.src_n) * it.k;
+                const std::int64_t elems     = std::int64_t(it.n) * it.k;
+                read_bf16_concat(model, it.srcs, src_elems, dst16, local_bytes);
+                if (elems > src_elems) {
+                    std::fill(dst16 + src_elems, dst16 + elems, std::uint16_t{0});
+                }
+            } else {
+                scratch.resize(std::size_t(it.n));
+                read_bf16_concat(model, it.srcs, it.n, scratch.data(), local_bytes);
+                auto* dstf      = reinterpret_cast<float*>(h_buf + ch.h_off);
+                const float bias = (it.kind == DenseKind::F32OnePlus) ? 1.0f : 0.0f;
+                for (std::int32_t i = 0; i < it.n; ++i) {
+                    dstf[i] = bias + bf16_to_f32(scratch[std::size_t(i)]);
+                }
+            }
+        };
+
+        const int workers =
+            static_cast<int>(std::min<std::size_t>(std::size_t(nthreads), batch.chunks.size()));
+        if (workers <= 1) {
+            std::vector<std::uint16_t> scratch;
+            std::uint64_t local_bytes = 0;
+            for (const auto& ch : batch.chunks) read_chunk(ch, scratch, local_bytes);
+            batch_read.store(local_bytes, std::memory_order_relaxed);
+        } else {
+            auto worker = [&] {
+                std::vector<std::uint16_t> scratch;
+                std::uint64_t local_bytes = 0;
+                try {
+                    while (true) {
+                        const std::size_t ci = next_c.fetch_add(1, std::memory_order_relaxed);
+                        if (ci >= batch.chunks.size()) break;
+                        read_chunk(batch.chunks[ci], scratch, local_bytes);
+                    }
+                } catch (...) {
+                    std::lock_guard<std::mutex> lk(err_mu);
+                    if (!err) err = std::current_exception();
+                }
+                batch_read.fetch_add(local_bytes, std::memory_order_relaxed);
+            };
+            std::vector<std::thread> pool;
+            pool.reserve(std::size_t(workers));
+            for (int t = 0; t < workers; ++t) pool.emplace_back(worker);
+            for (auto& th : pool) th.join();
+            if (err) std::rethrow_exception(err);
+        }
+        bytes_read += batch_read.load();
+
+        // Enqueue GPU H2D + quantize for all chunks in this batch on `stream`.
+        for (const auto& ch : batch.chunks) {
+            const DensePlanItem& it = plan[ch.plan_idx];
+            const auto* src_h       = h_buf + ch.h_off;
+            if (it.kind == DenseKind::Fp8Row) {
+                auto* d_chunk = static_cast<std::uint8_t*>(d_stage.p) + ch.h_off;
+                CUDA_CHECK(cudaMemcpyAsync(d_chunk, src_h, ch.bytes, cudaMemcpyHostToDevice, stream));
+                if (options.dense_bf16) {
+                    CUDA_CHECK(cudaMemcpyAsync(
+                        d16_base + it.bf16_off + std::size_t(ch.row0) * std::size_t(it.k) * 2,
+                        d_chunk, ch.bytes, cudaMemcpyDeviceToDevice, stream));
+                }
+                if (ch.use_h64) {
+                    kernels::quantize_bf16_to_int8_h64_row(
+                        reinterpret_cast<const __nv_bfloat16*>(d_chunk), ch.rows, it.k,
+                        d_base + it.data_off + std::size_t(ch.row0) * std::size_t(it.k),
+                        reinterpret_cast<__nv_bfloat16*>(d_base + it.scale_off) + ch.row0, stream);
+                } else if (ch.use_int8) {
+                    kernels::quantize_bf16_to_int8_row(
+                        reinterpret_cast<const __nv_bfloat16*>(d_chunk), ch.rows, it.k,
+                        d_base + it.data_off + std::size_t(ch.row0) * std::size_t(it.k),
+                        reinterpret_cast<__nv_bfloat16*>(d_base + it.scale_off) + ch.row0, stream);
+                } else {
+                    kernels::quantize_bf16_to_fp8_row(
+                        reinterpret_cast<const __nv_bfloat16*>(d_chunk), ch.rows, it.k,
+                        d_base + it.data_off + std::size_t(ch.row0) * std::size_t(it.k),
+                        reinterpret_cast<__nv_bfloat16*>(d_base + it.scale_off) + ch.row0, stream);
+                }
+            } else {
+                CUDA_CHECK(cudaMemcpyAsync(d_base + it.data_off, src_h, ch.bytes,
+                                           cudaMemcpyHostToDevice, stream));
+            }
+            h2d_bytes += ch.bytes;
+        }
+        CUDA_CHECK(cudaEventRecord(stage_done[slot], stream));
+    }
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+
+    const auto t_p1_end = std::chrono::steady_clock::now();
     // 2. Token embedding: place in VRAM when >= 4 GiB headroom remains after dense + experts
     // (eliminates 4x/step PCIe gather latency on 32 GiB GPUs), else host-mapped pinned memory.
     {
@@ -435,15 +539,42 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
         if (can_vram) {
             w.embed_dev_ = DeviceBuffer(expect_bytes);
             auto* d_emb  = static_cast<std::uint8_t*>(w.embed_dev_.p);
-            const std::size_t chunk_bytes = kStageElems * sizeof(__nv_bfloat16);
-            for (std::size_t off = 0; off < expect_bytes; off += chunk_bytes) {
-                const std::size_t nb = std::min(chunk_bytes, expect_bytes - off);
-                ref.file->read_range(ref->offset + off, nb, h_stage.data());
-                CUDA_CHECK(cudaMemcpyAsync(d_emb + off, h_stage.data(), nb,
-                                           cudaMemcpyHostToDevice, stream));
-                CUDA_CHECK(cudaStreamSynchronize(stream));
+            int chunk_idx = 0;
+            for (std::size_t off = 0; off < expect_bytes; off += kStageBytes, ++chunk_idx) {
+                const int slot       = chunk_idx & 1;
+                if (chunk_idx >= 2) CUDA_CHECK(cudaEventSynchronize(stage_done[slot]));
+                const std::size_t nb = std::min(kStageBytes, expect_bytes - off);
+                auto* h_ptr          = static_cast<std::uint8_t*>(h_stage_buf[slot].data());
+                const int ew         = std::min(nthreads, 4);
+                if (ew <= 1 || nb < (16ULL << 20)) {
+                    ref.file->read_range(ref->offset + off, nb, h_ptr);
+                } else {
+                    std::exception_ptr err;
+                    std::mutex err_mu;
+                    std::vector<std::thread> pool;
+                    pool.reserve(std::size_t(ew));
+                    const std::size_t slice = (nb + std::size_t(ew) - 1) / std::size_t(ew);
+                    for (int t = 0; t < ew; ++t) {
+                        const std::size_t so = std::size_t(t) * slice;
+                        if (so >= nb) break;
+                        const std::size_t sn = std::min(slice, nb - so);
+                        pool.emplace_back([&, so, sn] {
+                            try {
+                                ref.file->read_range(ref->offset + off + so, sn, h_ptr + so);
+                            } catch (...) {
+                                std::lock_guard<std::mutex> lk(err_mu);
+                                if (!err) err = std::current_exception();
+                            }
+                        });
+                    }
+                    for (auto& th : pool) th.join();
+                    if (err) std::rethrow_exception(err);
+                }
+                CUDA_CHECK(cudaMemcpyAsync(d_emb + off, h_ptr, nb, cudaMemcpyHostToDevice, stream));
+                CUDA_CHECK(cudaEventRecord(stage_done[slot], stream));
                 h2d_bytes += nb;
             }
+            CUDA_CHECK(cudaStreamSynchronize(stream));
             w.embedding_.host   = nullptr;
             w.embedding_.device = static_cast<const __nv_bfloat16*>(w.embed_dev_.p);
         } else {
@@ -459,13 +590,24 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
         w.embedding_.cols = kHidden;
         bytes_read += expect_bytes;
     }
+    const auto t_p2_end = std::chrono::steady_clock::now();
 
-    // 3. Load 40 main layers' NVFP4 routed experts (interleaving gate/up rows into w13).
+    // 3. Load 40 main layers' NVFP4 routed experts (interleaving gate/up rows into w13),
+    //    double-buffering pinned host staging with a persistent worker pool so layer l+1
+    //    CPU read+interleave overlaps 100% behind layer l's 432 MiB PCIe H2D transfer.
     {
-        PinnedHostBuffer layer_host(ExpertLayerBytes::kTotal);
-        auto* h_layer = static_cast<std::uint8_t*>(layer_host.data());
-        auto* d_exps  = static_cast<std::uint8_t*>(w.experts_.p);
-        const int nthreads = std::clamp(options.read_threads, 1, 16);
+        PinnedHostBuffer layer_host_0(ExpertLayerBytes::kTotal);
+        std::unique_ptr<PinnedHostBuffer> layer_host_1;
+        try {
+            layer_host_1 = std::make_unique<PinnedHostBuffer>(ExpertLayerBytes::kTotal);
+        } catch (...) {
+            layer_host_1.reset();
+        }
+        const int num_bufs     = layer_host_1 ? 2 : 1;
+        std::uint8_t* h_bufs[2] = {static_cast<std::uint8_t*>(layer_host_0.data()),
+                                   layer_host_1 ? static_cast<std::uint8_t*>(layer_host_1->data())
+                                                : static_cast<std::uint8_t*>(layer_host_0.data())};
+        auto* d_exps       = static_cast<std::uint8_t*>(w.experts_.p);
 
         constexpr std::uint64_t kGateCodeRow  = kHidden / 2;   // 1024 B
         constexpr std::uint64_t kGateScaleRow = kHidden / 16;  // 128 B
@@ -476,78 +618,134 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
         constexpr std::uint64_t kW2CodeExp    = std::uint64_t(kHidden) * (kExpertInter / 2);
         constexpr std::uint64_t kW2ScaleExp   = std::uint64_t(kHidden) * (kExpertInter / 16);
 
-        for (int l = 0; l < kLayers; ++l) {
-            std::atomic<int> next_e{0};
-            std::atomic<std::uint64_t> layer_read{0};
-            std::exception_ptr err;
-            std::mutex err_mu;
+        // Persistent worker pool for all 40 layers (avoids 40x thread spawn/join + 320x heap alloc).
+        std::mutex job_mu;
+        std::condition_variable job_cv, done_cv;
+        int cur_epoch            = 0;
+        int finished_workers     = 0;
+        bool stop_pool           = false;
+        std::uint8_t* cur_hlayer = nullptr;
+        std::string cur_lpfx;
+        std::atomic<int> next_e{0};
+        std::atomic<std::uint64_t> layer_read{0};
+        std::exception_ptr err;
+        std::mutex err_mu;
 
-            auto* h_w13_c  = h_layer + ExpertLayerBytes::kOffW13Codes;
-            auto* h_w13_s  = h_layer + ExpertLayerBytes::kOffW13Scales;
-            auto* h_w13_gf = reinterpret_cast<float*>(h_layer + ExpertLayerBytes::kOffW13GateF);
-            auto* h_w13_uf = reinterpret_cast<float*>(h_layer + ExpertLayerBytes::kOffW13UpF);
-            auto* h_w2_c   = h_layer + ExpertLayerBytes::kOffW2Codes;
-            auto* h_w2_s   = h_layer + ExpertLayerBytes::kOffW2Scales;
-            auto* h_w2_f   = reinterpret_cast<float*>(h_layer + ExpertLayerBytes::kOffW2F);
-
-            const std::string lpfx = hfp + "layers." + std::to_string(l) + ".mlp.experts.";
-            auto worker = [&] {
+        std::vector<std::thread> pool;
+        pool.reserve(std::size_t(nthreads));
+        for (int t = 0; t < nthreads; ++t) {
+            pool.emplace_back([&] {
                 std::vector<std::uint8_t> gc(kGateCodeExp), uc(kGateCodeExp);
                 std::vector<std::uint8_t> gs(kGateScaleExp), us(kGateScaleExp);
-                std::uint64_t local_bytes = 0;
-                try {
-                    while (true) {
-                        const int e = next_e.fetch_add(1, std::memory_order_relaxed);
-                        if (e >= kExperts) break;
-                        const std::string ep = lpfx + std::to_string(e) + ".";
-                        read_single_u8(model, ep + "gate_proj.weight", kGateCodeExp, gc.data(), local_bytes);
-                        read_single_u8(model, ep + "up_proj.weight", kGateCodeExp, uc.data(), local_bytes);
-                        read_single_u8(model, ep + "gate_proj.weight_scale", kGateScaleExp, gs.data(), local_bytes);
-                        read_single_u8(model, ep + "up_proj.weight_scale", kGateScaleExp, us.data(), local_bytes);
-                        h_w13_gf[e] = read_scalar_f32(model, ep + "gate_proj.weight_scale_2", local_bytes);
-                        h_w13_uf[e] = read_scalar_f32(model, ep + "up_proj.weight_scale_2", local_bytes);
-
-                        // Interleave gate row i -> 2i, up row i -> 2i+1.
-                        std::uint8_t* c_dst = h_w13_c + std::uint64_t(e) * kW13CodeExp;
-                        std::uint8_t* s_dst = h_w13_s + std::uint64_t(e) * kW13ScaleExp;
-                        for (int r = 0; r < kExpertInter; ++r) {
-                            std::memcpy(c_dst + std::uint64_t(2 * r) * kGateCodeRow,
-                                        gc.data() + std::uint64_t(r) * kGateCodeRow, kGateCodeRow);
-                            std::memcpy(c_dst + std::uint64_t(2 * r + 1) * kGateCodeRow,
-                                        uc.data() + std::uint64_t(r) * kGateCodeRow, kGateCodeRow);
-                            std::memcpy(s_dst + std::uint64_t(2 * r) * kGateScaleRow,
-                                        gs.data() + std::uint64_t(r) * kGateScaleRow, kGateScaleRow);
-                            std::memcpy(s_dst + std::uint64_t(2 * r + 1) * kGateScaleRow,
-                                        us.data() + std::uint64_t(r) * kGateScaleRow, kGateScaleRow);
-                        }
-
-                        read_single_u8(model, ep + "down_proj.weight", kW2CodeExp,
-                                       h_w2_c + std::uint64_t(e) * kW2CodeExp, local_bytes);
-                        read_single_u8(model, ep + "down_proj.weight_scale", kW2ScaleExp,
-                                       h_w2_s + std::uint64_t(e) * kW2ScaleExp, local_bytes);
-                        h_w2_f[e] = read_scalar_f32(model, ep + "down_proj.weight_scale_2", local_bytes);
+                int seen_epoch = 0;
+                for (;;) {
+                    {
+                        std::unique_lock<std::mutex> lk(job_mu);
+                        job_cv.wait(lk, [&] { return stop_pool || cur_epoch != seen_epoch; });
+                        if (stop_pool) return;
+                        seen_epoch = cur_epoch;
                     }
-                } catch (...) {
-                    std::lock_guard<std::mutex> lk(err_mu);
-                    if (!err) err = std::current_exception();
+                    auto* h_layer  = cur_hlayer;
+                    auto* h_w13_c  = h_layer + ExpertLayerBytes::kOffW13Codes;
+                    auto* h_w13_s  = h_layer + ExpertLayerBytes::kOffW13Scales;
+                    auto* h_w13_gf = reinterpret_cast<float*>(h_layer + ExpertLayerBytes::kOffW13GateF);
+                    auto* h_w13_uf = reinterpret_cast<float*>(h_layer + ExpertLayerBytes::kOffW13UpF);
+                    auto* h_w2_c   = h_layer + ExpertLayerBytes::kOffW2Codes;
+                    auto* h_w2_s   = h_layer + ExpertLayerBytes::kOffW2Scales;
+                    auto* h_w2_f   = reinterpret_cast<float*>(h_layer + ExpertLayerBytes::kOffW2F);
+                    std::uint64_t local_bytes = 0;
+                    try {
+                        while (true) {
+                            const int e = next_e.fetch_add(1, std::memory_order_relaxed);
+                            if (e >= kExperts) break;
+                            const std::string ep = cur_lpfx + std::to_string(e) + ".";
+                            read_single_u8(model, ep + "gate_proj.weight", kGateCodeExp, gc.data(), local_bytes);
+                            read_single_u8(model, ep + "up_proj.weight", kGateCodeExp, uc.data(), local_bytes);
+                            read_single_u8(model, ep + "gate_proj.weight_scale", kGateScaleExp, gs.data(), local_bytes);
+                            read_single_u8(model, ep + "up_proj.weight_scale", kGateScaleExp, us.data(), local_bytes);
+                            h_w13_gf[e] = read_scalar_f32(model, ep + "gate_proj.weight_scale_2", local_bytes);
+                            h_w13_uf[e] = read_scalar_f32(model, ep + "up_proj.weight_scale_2", local_bytes);
+
+                            std::uint8_t* c_dst = h_w13_c + std::uint64_t(e) * kW13CodeExp;
+                            std::uint8_t* s_dst = h_w13_s + std::uint64_t(e) * kW13ScaleExp;
+                            for (int r = 0; r < kExpertInter; ++r) {
+                                std::memcpy(c_dst + std::uint64_t(2 * r) * kGateCodeRow,
+                                            gc.data() + std::uint64_t(r) * kGateCodeRow, kGateCodeRow);
+                                std::memcpy(c_dst + std::uint64_t(2 * r + 1) * kGateCodeRow,
+                                            uc.data() + std::uint64_t(r) * kGateCodeRow, kGateCodeRow);
+                                std::memcpy(s_dst + std::uint64_t(2 * r) * kGateScaleRow,
+                                            gs.data() + std::uint64_t(r) * kGateScaleRow, kGateScaleRow);
+                                std::memcpy(s_dst + std::uint64_t(2 * r + 1) * kGateScaleRow,
+                                            us.data() + std::uint64_t(r) * kGateScaleRow, kGateScaleRow);
+                            }
+
+                            read_single_u8(model, ep + "down_proj.weight", kW2CodeExp,
+                                           h_w2_c + std::uint64_t(e) * kW2CodeExp, local_bytes);
+                            read_single_u8(model, ep + "down_proj.weight_scale", kW2ScaleExp,
+                                           h_w2_s + std::uint64_t(e) * kW2ScaleExp, local_bytes);
+                            h_w2_f[e] = read_scalar_f32(model, ep + "down_proj.weight_scale_2", local_bytes);
+                        }
+                    } catch (...) {
+                        std::lock_guard<std::mutex> lk(err_mu);
+                        if (!err) err = std::current_exception();
+                    }
+                    layer_read.fetch_add(local_bytes, std::memory_order_relaxed);
+                    {
+                        std::lock_guard<std::mutex> lk(job_mu);
+                        if (++finished_workers == nthreads) done_cv.notify_one();
+                    }
                 }
-                layer_read.fetch_add(local_bytes, std::memory_order_relaxed);
-            };
-            std::vector<std::thread> pool;
-            pool.reserve(std::size_t(nthreads));
-            for (int t = 0; t < nthreads; ++t) pool.emplace_back(worker);
-            for (auto& th : pool) th.join();
+            });
+        }
+
+        struct PoolGuard {
+            std::mutex& mu;
+            std::condition_variable& cv;
+            bool& stop;
+            std::vector<std::thread>& threads;
+            ~PoolGuard() {
+                {
+                    std::lock_guard<std::mutex> lk(mu);
+                    stop = true;
+                }
+                cv.notify_all();
+                for (auto& th : threads) {
+                    if (th.joinable()) th.join();
+                }
+            }
+        } pool_guard{job_mu, job_cv, stop_pool, pool};
+
+        for (int l = 0; l < kLayers; ++l) {
+            const int slot = (num_bufs == 2) ? (l & 1) : 0;
+            if (l >= num_bufs) CUDA_CHECK(cudaEventSynchronize(stage_done[slot]));
+            {
+                std::lock_guard<std::mutex> lk(job_mu);
+                cur_hlayer       = h_bufs[slot];
+                cur_lpfx         = hfp + "layers." + std::to_string(l) + ".mlp.experts.";
+                finished_workers = 0;
+                next_e.store(0, std::memory_order_relaxed);
+                layer_read.store(0, std::memory_order_relaxed);
+                ++cur_epoch;
+            }
+            job_cv.notify_all();
+            {
+                std::unique_lock<std::mutex> lk(job_mu);
+                done_cv.wait(lk, [&] { return finished_workers == nthreads; });
+            }
             if (err) std::rethrow_exception(err);
 
             std::uint8_t* d_layer = d_exps + std::uint64_t(l) * ExpertLayerBytes::kTotal;
-            CUDA_CHECK(cudaMemcpyAsync(d_layer, h_layer, ExpertLayerBytes::kTotal,
+            CUDA_CHECK(cudaMemcpyAsync(d_layer, h_bufs[slot], ExpertLayerBytes::kTotal,
                                        cudaMemcpyHostToDevice, stream));
-            CUDA_CHECK(cudaStreamSynchronize(stream));
+            CUDA_CHECK(cudaEventRecord(stage_done[slot], stream));
             w.layers_[std::size_t(l)].experts = bind_experts(d_layer);
             bytes_read += layer_read.load();
             h2d_bytes += ExpertLayerBytes::kTotal;
         }
+        CUDA_CHECK(cudaStreamSynchronize(stream));
     }
+
+    auto& h_stage = h_stage_buf[0];
 
     // 4. Quantize MTP's 256 experts to NVFP4 on GPU (supports both fused BF16 gate_up_proj/down_proj
     // and per-expert FP8-E4M3 block-128 weight + weight_scale_inv checkpoints).
@@ -718,8 +916,11 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
     w.stats_.experts_vram = std::uint64_t(kLayers) * ExpertLayerBytes::kTotal;
     w.stats_.mtp_vram     = has_mtp ? ExpertLayerBytes::kTotal : 0;
 
-    spdlog::info("loaded Qwen4-35B-A3B in {:.2f}s: dense {:.2f} GiB, experts {:.2f} GiB, mtp {:.2f} GiB, embed {:.2f} GiB ({})",
+    spdlog::info("loaded Qwen4-35B-A3B in {:.2f}s (dense {:.2f}s, embed {:.2f}s, experts {:.2f}s): dense {:.2f} GiB, experts {:.2f} GiB, mtp {:.2f} GiB, embed {:.2f} GiB ({})",
                  w.stats_.load_seconds,
+                 std::chrono::duration<double>(t_p1_end - t0).count(),
+                 std::chrono::duration<double>(t_p2_end - t_p1_end).count(),
+                 std::chrono::duration<double>(std::chrono::steady_clock::now() - t_p2_end).count(),
                  double(w.stats_.dense_vram) / double(1ull << 30),
                  double(w.stats_.experts_vram) / double(1ull << 30),
                  double(w.stats_.mtp_vram) / double(1ull << 30),
