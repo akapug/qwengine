@@ -19,7 +19,11 @@ union Fp8A16PairBits {
 };
 
 __device__ __forceinline__ unsigned fp8_e4m3x2_to_bf16x2_bits(unsigned packed) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+    unsigned out;
+    asm("cvt.rn.bf16x2.e4m3x2 %0, %1;" : "=r"(out) : "h"(static_cast<std::uint16_t>(packed)));
+    return out;
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
     __nv_fp8x2_e4m3 fp8;
     fp8.__x                 = static_cast<std::uint16_t>(packed);
     const __half2 half_pair = static_cast<__half2>(fp8);
