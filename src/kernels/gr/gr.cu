@@ -3,6 +3,7 @@
 #include "core/device.h"
 #include "core/model_dims.h"
 #include "kernels/common/hadamard.cuh"
+#include "kernels/common/l2.cuh"
 #include "kernels/common/math.cuh"
 #include "kernels/common/memory.cuh"
 #include "kernels/common/nvfp4_codec.cuh"
@@ -69,12 +70,15 @@ __global__ __launch_bounds__(kThreads) void gr_norm_kernel(const float* __restri
     const int d0    = static_cast<int>(threadIdx.x) * kVector;
     const float* xt = x + static_cast<std::int64_t>(token) * kWidth;
 
+    const std::uint64_t pol_first = l2::policy<l2::Evict::first>();
     float v[kStreams][kVector];
     float ss[kStreams];
 #pragma unroll
     for (int s = 0; s < kStreams; ++s) {
-        const float4 a = load_vec<float4>(xt + s * kHidden + d0);
-        const float4 b = load_vec<float4>(xt + s * kHidden + d0 + 4);
+        const uint4 au = l2::ld_stream<l2::Evict::first>(xt + s * kHidden + d0, pol_first);
+        const uint4 bu = l2::ld_stream<l2::Evict::first>(xt + s * kHidden + d0 + 4, pol_first);
+        const float4 a = *reinterpret_cast<const float4*>(&au);
+        const float4 b = *reinterpret_cast<const float4*>(&bu);
         v[s][0] = a.x, v[s][1] = a.y, v[s][2] = a.z, v[s][3] = a.w;
         v[s][4] = b.x, v[s][5] = b.y, v[s][6] = b.z, v[s][7] = b.w;
         float acc = 0.f;

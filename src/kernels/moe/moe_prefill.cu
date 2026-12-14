@@ -1063,6 +1063,7 @@ __global__ void __launch_bounds__(256, 2) wgemm_nvfp4_2term_kernel(const Fp4Gemm
         ? (MODE == Mode::Up ? g.w.pair_token[pb + sc_a_r] : (pb + sc_a_r))
         : 0;
     const int sc_w_r = tid - 128;
+    const std::uint64_t pol_first = l2::policy<l2::Evict::first>();
 
     auto stage_tile = [&](int stage, int ks) {
         unsigned char* ahis  = ahi_smem + stage * kFp4ABytes;
@@ -1076,10 +1077,12 @@ __global__ void __launch_bounds__(256, 2) wgemm_nvfp4_2term_kernel(const Fp4Gemm
         const std::size_t ao = static_cast<std::size_t>(src_a) * CODE_ROW + koff;
         cp_async16(ahis + swz64(ar, ac), g.a_hi + ao, ab);
         cp_async16(alos + swz64(ar, ac), g.a_lo + ao, ab);
-        cp_async16(ws_p + swz64(ar, ac),
-                   w_code_tile + static_cast<std::size_t>(ar) * CODE_ROW + koff, 16);
-        cp_async16(ws_p + swz64(wr1, ac),
-                   w_code_tile + static_cast<std::size_t>(wr1) * CODE_ROW + koff, 16);
+        l2::cp_async16<l2::Evict::first>(
+            ws_p + swz64(ar, ac),
+            w_code_tile + static_cast<std::size_t>(ar) * CODE_ROW + koff, pol_first);
+        l2::cp_async16<l2::Evict::first>(
+            ws_p + swz64(wr1, ac),
+            w_code_tile + static_cast<std::size_t>(wr1) * CODE_ROW + koff, pol_first);
         if (tid < 64) {
             cp_async8(schis + sc_a_r * 8,
                       g.s_hi + static_cast<std::size_t>(sc_a_src) * SCALE_ROW + ks * 8,
@@ -1098,10 +1101,11 @@ __global__ void __launch_bounds__(256, 2) wgemm_nvfp4_2term_kernel(const Fp4Gemm
     stage_tile(0, 0);
     if constexpr (KS > 1) stage_tile(1, 1);
 
-    float acc[2][4][4] = {};
-    const int wm_base  = wm * 32;
-    const int wn_base  = wn * 32;
-    const bool m_valid = wm_base < n;
+    float acc[2][4][4]  = {};
+    const int wm_base   = wm * 32;
+    const int wn_base   = wn * 32;
+    const bool m_valid  = wm_base < n;
+    const bool m1_valid = (wm_base + 16) < n;
 
 #pragma unroll 1
     for (int ks = 0; ks < KS; ++ks) {
@@ -1117,37 +1121,66 @@ __global__ void __launch_bounds__(256, 2) wgemm_nvfp4_2term_kernel(const Fp4Gemm
             const unsigned char* schis = schi_smem + stage * kFp4ScABytes;
             const unsigned char* sclos = sclo_smem + stage * kFp4ScABytes;
             const unsigned char* scws  = scw_smem + stage * kFp4ScWBytes;
+            if (m1_valid) {
 #pragma unroll
-            for (int kk = 0; kk < 2; ++kk) {
-                unsigned ahi[2][4], alo[2][4], sfhi[2], sflo[2];
-#pragma unroll
-                for (int mt = 0; mt < 2; ++mt) {
-                    const int r   = wm_base + mt * 16 + (lane & 15);
-                    const int seg = kk * 2 + (lane >> 4);
-                    ldmatrix_x4(ahi[mt][0], ahi[mt][1], ahi[mt][2], ahi[mt][3],
-                                smem_addr(ahis + swz64(r, seg)));
-                    ldmatrix_x4(alo[mt][0], alo[mt][1], alo[mt][2], alo[mt][3],
-                                smem_addr(alos + swz64(r, seg)));
-                    const int sr = (wm_base + mt * 16 + mg + (mc & 1) * 8) * 8 + kk * 4;
-                    sfhi[mt] = *reinterpret_cast<const unsigned*>(schis + sr);
-                    sflo[mt] = *reinterpret_cast<const unsigned*>(sclos + sr);
-                }
-#pragma unroll
-                for (int nt = 0; nt < 4; ++nt) {
-                    const int br   = wn_base + nt * 8 + (lane & 7);
-                    const int bseg = kk * 2 + ((lane >> 3) & 1);
-                    unsigned b0, b1;
-                    ldmatrix_x2(b0, b1, smem_addr(ws_p + swz64(br, bseg)));
-                    const unsigned sfb = *reinterpret_cast<const unsigned*>(
-                        scws + (wn_base + nt * 8 + mg) * 8 + kk * 4);
+                for (int kk = 0; kk < 2; ++kk) {
+                    unsigned ahi[2][4], alo[2][4], sfhi[2], sflo[2];
 #pragma unroll
                     for (int mt = 0; mt < 2; ++mt) {
-                        mma_nvfp4_e4m3(acc[mt][nt][0], acc[mt][nt][1], acc[mt][nt][2],
-                                       acc[mt][nt][3], ahi[mt][0], ahi[mt][1], ahi[mt][2],
-                                       ahi[mt][3], b0, b1, sfhi[mt], sfb);
-                        mma_nvfp4_e4m3(acc[mt][nt][0], acc[mt][nt][1], acc[mt][nt][2],
-                                       acc[mt][nt][3], alo[mt][0], alo[mt][1], alo[mt][2],
-                                       alo[mt][3], b0, b1, sflo[mt], sfb);
+                        const int r   = wm_base + mt * 16 + (lane & 15);
+                        const int seg = kk * 2 + (lane >> 4);
+                        ldmatrix_x4(ahi[mt][0], ahi[mt][1], ahi[mt][2], ahi[mt][3],
+                                    smem_addr(ahis + swz64(r, seg)));
+                        ldmatrix_x4(alo[mt][0], alo[mt][1], alo[mt][2], alo[mt][3],
+                                    smem_addr(alos + swz64(r, seg)));
+                        const int sr = (wm_base + mt * 16 + mg + (mc & 1) * 8) * 8 + kk * 4;
+                        sfhi[mt] = *reinterpret_cast<const unsigned*>(schis + sr);
+                        sflo[mt] = *reinterpret_cast<const unsigned*>(sclos + sr);
+                    }
+#pragma unroll
+                    for (int nt = 0; nt < 4; ++nt) {
+                        const int br   = wn_base + nt * 8 + (lane & 7);
+                        const int bseg = kk * 2 + ((lane >> 3) & 1);
+                        unsigned b0, b1;
+                        ldmatrix_x2(b0, b1, smem_addr(ws_p + swz64(br, bseg)));
+                        const unsigned sfb = *reinterpret_cast<const unsigned*>(
+                            scws + (wn_base + nt * 8 + mg) * 8 + kk * 4);
+#pragma unroll
+                        for (int mt = 0; mt < 2; ++mt) {
+                            mma_nvfp4_e4m3(acc[mt][nt][0], acc[mt][nt][1], acc[mt][nt][2],
+                                           acc[mt][nt][3], ahi[mt][0], ahi[mt][1], ahi[mt][2],
+                                           ahi[mt][3], b0, b1, sfhi[mt], sfb);
+                            mma_nvfp4_e4m3(acc[mt][nt][0], acc[mt][nt][1], acc[mt][nt][2],
+                                           acc[mt][nt][3], alo[mt][0], alo[mt][1], alo[mt][2],
+                                           alo[mt][3], b0, b1, sflo[mt], sfb);
+                        }
+                    }
+                }
+            } else {
+#pragma unroll
+                for (int kk = 0; kk < 2; ++kk) {
+                    unsigned ahi0[4], alo0[4];
+                    const int r   = wm_base + (lane & 15);
+                    const int seg = kk * 2 + (lane >> 4);
+                    ldmatrix_x4(ahi0[0], ahi0[1], ahi0[2], ahi0[3],
+                                smem_addr(ahis + swz64(r, seg)));
+                    ldmatrix_x4(alo0[0], alo0[1], alo0[2], alo0[3],
+                                smem_addr(alos + swz64(r, seg)));
+                    const int sr       = (wm_base + mg + (mc & 1) * 8) * 8 + kk * 4;
+                    const unsigned sfh = *reinterpret_cast<const unsigned*>(schis + sr);
+                    const unsigned sfl = *reinterpret_cast<const unsigned*>(sclos + sr);
+#pragma unroll
+                    for (int nt = 0; nt < 4; ++nt) {
+                        const int br   = wn_base + nt * 8 + (lane & 7);
+                        const int bseg = kk * 2 + ((lane >> 3) & 1);
+                        unsigned b0, b1;
+                        ldmatrix_x2(b0, b1, smem_addr(ws_p + swz64(br, bseg)));
+                        const unsigned sfb = *reinterpret_cast<const unsigned*>(
+                            scws + (wn_base + nt * 8 + mg) * 8 + kk * 4);
+                        mma_nvfp4_e4m3(acc[0][nt][0], acc[0][nt][1], acc[0][nt][2], acc[0][nt][3],
+                                       ahi0[0], ahi0[1], ahi0[2], ahi0[3], b0, b1, sfh, sfb);
+                        mma_nvfp4_e4m3(acc[0][nt][0], acc[0][nt][1], acc[0][nt][2], acc[0][nt][3],
+                                       alo0[0], alo0[1], alo0[2], alo0[3], b0, b1, sfl, sfb);
                     }
                 }
             }
@@ -1267,10 +1300,12 @@ prefill_combine_gr_kernel(const uint4* __restrict__ down, const float* __restric
     const int t   = static_cast<int>(blockIdx.x);
     const int tid = static_cast<int>(threadIdx.x);  // 0..255, owns channels 8*tid..8*tid+7
     const int d0  = tid * 8;
+    const std::uint64_t pol_first = l2::policy<l2::Evict::first>();
     float acc[8]  = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 #pragma unroll
     for (int k = 0; k < kTopK; ++k) {
-        const uint4 d  = down[(static_cast<std::size_t>(t) * kTopK + k) * (kHidden / 8) + tid];
+        const uint4 d  = l2::ld_stream<l2::Evict::first>(
+            down + (static_cast<std::size_t>(t) * kTopK + k) * (kHidden / 8) + tid, pol_first);
         const float wk = wts[static_cast<std::size_t>(t) * kTopK + k];
         acc[0] = fmaf(bf_lo(d.x), wk, acc[0]);
         acc[1] = fmaf(bf_hi(d.x), wk, acc[1]);
@@ -1304,14 +1339,16 @@ prefill_combine_gr_kernel(const uint4* __restrict__ down, const float* __restric
 #pragma unroll
     for (int s = 0; s < kStreams; ++s) {
         float* dst      = xt + s * kHidden;
-        const float4 a  = *reinterpret_cast<const float4*>(dst);
-        const float4 b  = *reinterpret_cast<const float4*>(dst + 4);
+        const uint4 au  = l2::ld_stream<l2::Evict::first>(dst, pol_first);
+        const uint4 bu  = l2::ld_stream<l2::Evict::first>(dst + 4, pol_first);
+        const float4 a  = *reinterpret_cast<const float4*>(&au);
+        const float4 b  = *reinterpret_cast<const float4*>(&bu);
         const float4 oa = make_float4(fmaf(gs[s], acc[0], a.x), fmaf(gs[s], acc[1], a.y),
                                       fmaf(gs[s], acc[2], a.z), fmaf(gs[s], acc[3], a.w));
         const float4 ob = make_float4(fmaf(gs[s], acc[4], b.x), fmaf(gs[s], acc[5], b.y),
                                       fmaf(gs[s], acc[6], b.z), fmaf(gs[s], acc[7], b.w));
-        *reinterpret_cast<float4*>(dst)     = oa;
-        *reinterpret_cast<float4*>(dst + 4) = ob;
+        l2::st16<l2::Evict::first>(dst, *reinterpret_cast<const uint4*>(&oa), pol_first);
+        l2::st16<l2::Evict::first>(dst + 4, *reinterpret_cast<const uint4*>(&ob), pol_first);
         if constexpr (FuseNorm) {
             v[s][0] = oa.x, v[s][1] = oa.y, v[s][2] = oa.z, v[s][3] = oa.w;
             v[s][4] = ob.x, v[s][5] = ob.y, v[s][6] = ob.z, v[s][7] = ob.w;
