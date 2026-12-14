@@ -44,6 +44,7 @@ Forward::Forward(const ForwardContext& ctx) : ctx_(ctx) {
     }
     if (ctx_.aux_stream && !ctx_.dense_bf16 && ctx_.fp8_path != k::Fp8LinearPath::A8) {
         check(cudaEventCreateWithFlags(&aux_fork_, cudaEventDisableTiming), "aux fork event");
+        check(cudaEventCreateWithFlags(&aux_mid_, cudaEventDisableTiming), "aux mid event");
         check(cudaEventCreateWithFlags(&aux_join_, cudaEventDisableTiming), "aux join event");
     }
 }
@@ -52,6 +53,7 @@ Forward::~Forward() {
     if (bg_fork_) cudaEventDestroy(bg_fork_);
     if (bg_join_) cudaEventDestroy(bg_join_);
     if (aux_fork_) cudaEventDestroy(aux_fork_);
+    if (aux_mid_) cudaEventDestroy(aux_mid_);
     if (aux_join_) cudaEventDestroy(aux_join_);
 }
 
@@ -371,8 +373,8 @@ void Forward::moe(const MoeWeights& w, int32_t l, float* X, const StepIo& io, cu
               "moe ablate zero");
         target_X = ws.X_mtp;
     }
-    dense(ws.mix, T, w.router, k::linear_store_f32(ws.router), s);
     if (io.pass == Pass::Prefill) {
+        dense(ws.mix, T, w.router, k::linear_store_f32(ws.router), s);
         // Overlap shared-expert dense GEMMs on aux_stream with routed MoE prefill
         // (topk + route + NVFP4 Up/Down); moe_prefill does not touch ws.linear_ws,
         // and joins aux_join_ immediately before prefill_combine_gr_kernel reads ws.y_shared.
@@ -405,12 +407,27 @@ void Forward::moe(const MoeWeights& w, int32_t l, float* X, const StepIo& io, cu
         k::moe_prefill(ws.mix, ws.router, dims::kRouterStride, T, exp, ws.y_shared, ws.inj, target_X,
                        ws.moe_prefill, s, y_shared_ready, next_ptr);
     } else {
-        const cudaStream_t aux    = fork_aux(io, s);
-        const cudaStream_t shared = aux ? aux : s;
-        dense(ws.mix, T, w.shared_gate_up, k::linear_swiglu(ws.shared_h), shared);
-        dense(ws.shared_h, T, w.shared_down,
-              k::linear_shared_scale(ws.y_shared, ws.router + dims::kExperts, dims::kRouterStride),
-              shared);
+        cudaStream_t aux = nullptr;
+        if (T <= 2 && (aux = fork_aux(io, s)) != nullptr) {
+            // For T <= 2, routed moe_up is short enough that shared_gate_up + shared_down sits on
+            // the critical path; overlap shared_gate_up (depends only on ws.mix) with router on s
+            // and wait on aux_mid_ right before shared_down reads router[kExperts].
+            dense(ws.mix, T, w.shared_gate_up, k::linear_swiglu(ws.shared_h), aux);
+            dense(ws.mix, T, w.router, k::linear_store_f32(ws.router), s);
+            check(cudaEventRecord(aux_mid_, s), "router ready");
+            check(cudaStreamWaitEvent(aux, aux_mid_, 0), "shared_down wait router");
+            dense(ws.shared_h, T, w.shared_down,
+                  k::linear_shared_scale(ws.y_shared, ws.router + dims::kExperts, dims::kRouterStride),
+                  aux);
+        } else {
+            dense(ws.mix, T, w.router, k::linear_store_f32(ws.router), s);
+            aux                       = fork_aux(io, s);
+            const cudaStream_t shared = aux ? aux : s;
+            dense(ws.mix, T, w.shared_gate_up, k::linear_swiglu(ws.shared_h), shared);
+            dense(ws.shared_h, T, w.shared_down,
+                  k::linear_shared_scale(ws.y_shared, ws.router + dims::kExperts, dims::kRouterStride),
+                  shared);
+        }
         k::moe_route_decode(ws.router, dims::kRouterStride, T, ws.moe_decode.idx, ws.moe_decode.wts,
                             s);
         k::moe_up_decode(ws.mix, T, ws.moe_decode.idx, exp, ws.moe_decode.act, /*pdl=*/true, s);

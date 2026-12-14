@@ -172,6 +172,7 @@ private:
     cudaEvent_t bg_join_  = nullptr;
     bool bg_pending_      = false;
     cudaEvent_t aux_fork_ = nullptr;
+    cudaEvent_t aux_mid_  = nullptr;
     cudaEvent_t aux_join_ = nullptr;
     std::function<void(int32_t, int32_t, int32_t)> gr_read_hook_;
     std::function<void(int32_t, int32_t, const __nv_bfloat16*, int32_t, int32_t)> proj_in_hook_;
