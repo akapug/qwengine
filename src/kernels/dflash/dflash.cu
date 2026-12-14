@@ -45,14 +45,15 @@ __device__ __constant__ double kDflashRopeInvFreq[64] = {
     1.28639694493697462e-07,
 };
 
-__device__ __forceinline__ void rope_sincos(std::int32_t pos, int pair, float& sine,
-                                            float& cosine) {
+__device__ __forceinline__ float2 rope_sincos(std::int32_t pos, int pair) {
     constexpr double kInvTwoPi = 1.59154943091895336e-01;
     constexpr double kTwoPi    = 6.28318530717958648e+00;
     const double angle         = static_cast<double>(pos) * kDflashRopeInvFreq[pair];
     const double turns         = angle * kInvTwoPi;
     const float reduced        = static_cast<float>(angle - nearbyint(turns) * kTwoPi);
+    float sine, cosine;
     sincosf(reduced, &sine, &cosine);
+    return make_float2(sine, cosine);
 }
 
 __device__ __forceinline__ float df_warp_sum(float v) {
@@ -169,8 +170,9 @@ __device__ __forceinline__ void dflash_kv_write_block(
 
     const float n0 = x0 * rstd * __bfloat162float(k_norm_w[tid]);
     const float n1 = x1 * rstd * __bfloat162float(k_norm_w[tid + 64]);
-    float s, c;
-    rope_sincos(pos, tid, s, c);
+    const float2 sc = rope_sincos(pos, tid);
+    const float s   = sc.x;
+    const float c   = sc.y;
 
     __nv_bfloat16* dst = k_ring + static_cast<std::int64_t>(slot) * kDflashKvDim +
                          head * kDflashHeadDim;
@@ -193,11 +195,39 @@ __global__ void dflash_context_kv_write_all_kernel(
     const __nv_bfloat16* __restrict__ kv_raw_all, DFlashKvWriteAllTargets targets,
     const std::int32_t* __restrict__ pos0_dev, const std::int32_t* __restrict__ valid_count_dev,
     std::int32_t T, std::int32_t pos0_host, std::int32_t ring_mask, float eps) {
+    static_assert(kDflashLayers == 5);
     const int layer = static_cast<int>(blockIdx.z);
     const __nv_bfloat16* kv_raw =
         kv_raw_all + static_cast<std::int64_t>(layer) * T * (2 * kDflashKvDim);
-    dflash_kv_write_block(kv_raw, targets.k_norm_w[layer], pos0_dev, valid_count_dev, pos0_host,
-                          ring_mask, eps, targets.k_ring[layer], targets.v_ring[layer]);
+    // Constant-index select keeps by-value `targets` in param cmem (eliminating 152 B stack spill).
+    const __nv_bfloat16* k_norm_w = targets.k_norm_w[0];
+    __nv_bfloat16* k_ring         = targets.k_ring[0];
+    __nv_bfloat16* v_ring         = targets.v_ring[0];
+    switch (layer) {
+    case 1:
+        k_norm_w = targets.k_norm_w[1];
+        k_ring   = targets.k_ring[1];
+        v_ring   = targets.v_ring[1];
+        break;
+    case 2:
+        k_norm_w = targets.k_norm_w[2];
+        k_ring   = targets.k_ring[2];
+        v_ring   = targets.v_ring[2];
+        break;
+    case 3:
+        k_norm_w = targets.k_norm_w[3];
+        k_ring   = targets.k_ring[3];
+        v_ring   = targets.v_ring[3];
+        break;
+    case 4:
+        k_norm_w = targets.k_norm_w[4];
+        k_ring   = targets.k_ring[4];
+        v_ring   = targets.v_ring[4];
+        break;
+    default: break;
+    }
+    dflash_kv_write_block(kv_raw, k_norm_w, pos0_dev, valid_count_dev, pos0_host, ring_mask, eps,
+                          k_ring, v_ring);
 }
 
 // ---------------------------------------------------------------------------
@@ -397,8 +427,9 @@ __global__ void dflash_qk_norm_rope_kernel(const __nv_bfloat16* __restrict__ qkv
     const __nv_bfloat16* nw = is_q ? q_norm_w : k_norm_w;
     const float w0          = __bfloat162float(nw[tid]);
     const float w1          = __bfloat162float(nw[tid + 64]);
-    float s, c;
-    rope_sincos(pdl_load_settled(frontier_dev) + t, tid, s, c);
+    const float2 sc         = rope_sincos(pdl_load_settled(frontier_dev) + t, tid);
+    const float s           = sc.x;
+    const float c           = sc.y;
     pdl_wait();
 
     const __nv_bfloat16* row =
@@ -1042,13 +1073,14 @@ __launch_bounds__(128) __global__
         }
     }
 
-    if constexpr (MaxRows == 7) {
+    if constexpr (MaxRows == 7 || MaxRows == 8) {
         const float s0 = warp_sum4(acc[0], acc[1], acc[2], acc[3], lane);
-        const float s1 = warp_sum4(acc[4], acc[5], acc[6], 0.0f, lane);
+        const float s1 =
+            warp_sum4(acc[4], acc[5], acc[6], MaxRows >= 8 ? acc[7] : 0.0f, lane);
         if ((lane & 7) == 0) {
             const int g = lane >> 3;
             if (g < rows) supp_logits[static_cast<std::int64_t>(g) * kDflashMaxSupplement + r] = s0 * scale;
-            if (g < 3 && (4 + g) < rows) {
+            if ((MaxRows >= 8 || g < 3) && (4 + g) < rows) {
                 supp_logits[static_cast<std::int64_t>(4 + g) * kDflashMaxSupplement + r] = s1 * scale;
             }
         }
@@ -1118,12 +1150,13 @@ __launch_bounds__(512) __global__ void dflash_select_candidates_kernel(
 
     __shared__ __align__(16) float s_pg[kDflashSelectorRank];
     __shared__ float scores[kDflashSelectorTopK];
+    __shared__ float s_probs[kDflashSelectorTopK];
     __shared__ std::int32_t s_pred;
     __shared__ std::int32_t s_cids[kDflashSelectorTopK];
 
     pdl_trigger();
-    const SamplingConfig cfg    = *cfg_ptr;
-    const bool greedy           = !(cfg.temperature > 0.0f);
+    const float temperature     = cfg_ptr->temperature;
+    const bool greedy           = !(temperature > 0.0f);
     const std::int32_t frontier = pdl_load_settled(frontier_dev);
     const std::uint32_t seq =
         seq_dev ? static_cast<std::uint32_t>(
@@ -1202,17 +1235,16 @@ __launch_bounds__(512) __global__ void dflash_select_candidates_kernel(
                 }
             } else {
                 const int slot = min(slot_base + i, 7);
-                float probs[kDflashSelectorTopK];
                 const float u =
-                    sampling_uniform(cfg.seed, frontier + 1 + i, kSamplePurposeDraft, seq);
+                    sampling_uniform(cfg_ptr->seed, frontier + 1 + i, kSamplePurposeDraft, seq);
                 best = draft_shaped_sample<kDflashSelectorTopK>(
-                    scores, cfg.temperature, cfg.draft_temp_scale[slot], cfg.draft_cut[slot], u,
-                    probs);
+                    scores, temperature, cfg_ptr->draft_temp_scale[slot], cfg_ptr->draft_cut[slot],
+                    u, s_probs);
                 if (dists_out) {
                     dists_out[i].n = kDflashSelectorTopK;
                     for (int c = 0; c < kDflashSelectorTopK; ++c) {
                         dists_out[i].ids[c]   = s_cids[c];
-                        dists_out[i].probs[c] = probs[c];
+                        dists_out[i].probs[c] = s_probs[c];
                     }
                 }
             }
@@ -1519,16 +1551,17 @@ __global__ __launch_bounds__(WARPS * 32, 6) void dflash_nvfp4_b8_kernel(
     constexpr int ITERS = (K / 128) / WARPS;
     static_assert((K / 128) % WARPS == 0);
 
-    __shared__ float red[WARPS][32][4];
+    // Transposed [WARPS][4][32] layout eliminates 4-way SMEM bank conflicts on store and load.
+    __shared__ float red[WARPS][4][32];
     const int tile = static_cast<int>(blockIdx.x);
     const int warp = static_cast<int>(threadIdx.x) >> 5;
     const int lane = static_cast<int>(threadIdx.x) & 31;
     const int g    = lane >> 2;
     const int t    = lane & 3;
 
-    const int row0            = tile * 16 + g;
-    const std::uint8_t* w0    = codes + static_cast<std::size_t>(row0) * CB;
-    const std::uint8_t* ws0   = scales + static_cast<std::size_t>(row0) * SB;
+    const int row0          = tile * 16 + g;
+    const std::uint8_t* w0  = codes + static_cast<std::size_t>(row0) * CB;
+    const std::uint8_t* ws0 = scales + static_cast<std::size_t>(row0) * SB;
 
     auto load_w = [&](DfNvfp4Frag& f, int c) {
         f.r0.q = df_ld_nvfp4_u4(w0 + 16 * c);
@@ -1551,8 +1584,6 @@ __global__ __launch_bounds__(WARPS * 32, 6) void dflash_nvfp4_b8_kernel(
     pdl_trigger();
     DfNvfp4Frag nxt;
     load_w(nxt, 4 * warp + t);
-    const float sc0 = __ldg(row_scale2 + row0);
-    const float sc1 = __ldg(row_scale2 + row0 + 8);
     pdl_wait();
     const __nv_bfloat16* xrow = pdl_coherent(x) + static_cast<std::size_t>(g) * K;
     load_x(nxt, xrow, 4 * warp + t);
@@ -1568,20 +1599,23 @@ __global__ __launch_bounds__(WARPS * 32, 6) void dflash_nvfp4_b8_kernel(
         df_decode_and_mma(cur, d);
     }
 
-    red[warp][lane][0] = d[0] * sc0;
-    red[warp][lane][1] = d[1] * sc0;
-    red[warp][lane][2] = d[2] * sc1;
-    red[warp][lane][3] = d[3] * sc1;
+    const int ep_row0  = tile * 16 + g;
+    const float sc0    = __ldg(row_scale2 + ep_row0);
+    const float sc1    = __ldg(row_scale2 + ep_row0 + 8);
+    red[warp][0][lane] = d[0] * sc0;
+    red[warp][1][lane] = d[1] * sc0;
+    red[warp][2][lane] = d[2] * sc1;
+    red[warp][3][lane] = d[3] * sc1;
     __syncthreads();
 
     if (warp != 0) return;
     float s[4] = {0.f, 0.f, 0.f, 0.f};
 #pragma unroll
     for (int w = 0; w < WARPS; ++w) {
-        s[0] += red[w][lane][0];
-        s[1] += red[w][lane][1];
-        s[2] += red[w][lane][2];
-        s[3] += red[w][lane][3];
+        s[0] += red[w][0][lane];
+        s[1] += red[w][1][lane];
+        s[2] += red[w][2][lane];
+        s[3] += red[w][3][lane];
     }
 
     if constexpr (SwiGlu) {
@@ -1604,12 +1638,12 @@ __global__ __launch_bounds__(WARPS * 32, 6) void dflash_nvfp4_b8_kernel(
             out[static_cast<std::size_t>(tok1) * out_n + col1] = swiglu(s[3], u3);
         }
     } else {
-        const int tok0                                     = 2 * t;
-        const int tok1                                     = tok0 + 1;
-        out[static_cast<std::size_t>(tok0) * N + row0]     = __float2bfloat16_rn(s[0]);
-        out[static_cast<std::size_t>(tok1) * N + row0]     = __float2bfloat16_rn(s[1]);
-        out[static_cast<std::size_t>(tok0) * N + row0 + 8] = __float2bfloat16_rn(s[2]);
-        out[static_cast<std::size_t>(tok1) * N + row0 + 8] = __float2bfloat16_rn(s[3]);
+        const int tok0                                        = 2 * t;
+        const int tok1                                        = tok0 + 1;
+        out[static_cast<std::size_t>(tok0) * N + ep_row0]     = __float2bfloat16_rn(s[0]);
+        out[static_cast<std::size_t>(tok1) * N + ep_row0]     = __float2bfloat16_rn(s[1]);
+        out[static_cast<std::size_t>(tok0) * N + ep_row0 + 8] = __float2bfloat16_rn(s[2]);
+        out[static_cast<std::size_t>(tok1) * N + ep_row0 + 8] = __float2bfloat16_rn(s[3]);
     }
 }
 
