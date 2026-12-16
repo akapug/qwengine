@@ -27,7 +27,7 @@ struct alignas(16) StepInDev {
   int32_t draft_kind;                 // 1: drafts are the previous step's MTP drafts d1..dk
   int32_t ple_history[2];             // {prev1, prev2} for VRAM-resident PLE hashing inside graphs
   uint32_t ple_seq;                   // async host PLE ready sequence (waited before Layer 1)
-  int32_t pad;                        // keep sizeof(StepInDev) a multiple of 16 bytes
+  int32_t rope_delta;                 // 3D mRoPE delta for decode after vision (0 for text-only)
 };
 
 // Device-resident step outputs, stored to device-mapped host memory at the end of every graph.

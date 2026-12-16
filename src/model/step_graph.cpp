@@ -286,6 +286,7 @@ void StepRunner::enqueue_step(int32_t T, cudaStream_t s, bool draft) {
         io.ple_ready_flag   = ple_ready_mapped_;
         io.ple_expected_seq = &in_dev_->ple_seq;
     }
+    io.rope_delta_dev = &in_dev_->rope_delta;
     fwd.embed(io, s);
     // All 5 DFlash2 target hidden taps are finalized as soon as the last tap layer (layer 36)
     // captures its tap. Fork fc + rmsnorm + 5x kv_proj onto lowest-priority bg_stream right after
@@ -505,6 +506,7 @@ StepResult StepRunner::step(int32_t anchor, std::span<const int32_t> drafts, boo
     in_host_->ple_history[1] = rt_.ngram_history().prev2;
     const uint32_t ple_seq   = ++ple_seq_;
     in_host_->ple_seq        = ple_seq;
+    in_host_->rope_delta     = rt_.rope_delta();
 
     auto& graph_slot = graphs_[raw_greedy_ ? 1u : 0u][std::size_t(T)];
     if (graph && !graph_slot) {

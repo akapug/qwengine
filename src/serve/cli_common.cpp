@@ -144,6 +144,8 @@ bool parse_engine_flag(std::string_view arg, const RequireValue& value, EngineOp
         options.dense_bf16 = parse_dense_bf16(value("--dense"));
     } else if (arg == "--no-cuda-graph") {
         options.use_cuda_graph = false;
+    } else if (arg == "--no-vision") {
+        options.enable_vision = false;
     } else if (arg == "--read-threads") {
         options.read_threads = parse_nonnegative_int(value("--read-threads"), "read-threads");
     } else if (arg == "--snapshots") {
@@ -218,6 +220,7 @@ std::string engine_flags_usage() {
            "  --kv k8v8|k8v4|k4v4|bf16  KV cache storage (default k8v8)\n"
            "  --dense fp8|bf16          dense weights (bf16 = validation mode; default fp8)\n"
            "  --no-cuda-graph           eager decode steps\n"
+           "  --no-vision               disable Qwen4-VL vision encoder (saves ~852 MiB VRAM)\n"
            "  --read-threads N          safetensors loader threads (default 8)\n"
            "  --snapshots N             session snapshot slots (default 6)\n"
            "  --kv-cache-dir PATH       persist KV prefix snapshots on disk across restarts (off by default)\n"
