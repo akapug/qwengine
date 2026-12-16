@@ -110,14 +110,14 @@ qwengine update   # pull updates, rebuild, and delta-download changed shards onl
 
 `qwengine` ships with [`satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated`](https://huggingface.co/satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated) (**v3**), editing only 7 BF16 Gated DeltaNet matrices while keeping all 10,240 NVFP4 experts and the PLE/MTP shard byte-identical to [`Integral-Inference/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/Integral-Inference/Qwen4-35B-A3B-NVFP4).
 
-| Benchmark | Untouched Base | Abliterated v1 | **Abliterated v3 (Default)** |
-| :--- | :---: | :---: | :---: |
-| **Actual Refusals** (`340` prompts) | `83.8%` (`285`) | `10.0%` (`34`) | **`0.9%` (`3/340`)** |
-| **KL Divergence vs Base** *(ans / text)* | `0.0000` / `0.0000` | `0.0289` / `0.0048` | **`0.0131` / `0.0033`** *(`97.4%` top-1)* |
-| **AIME 2024 + 2025** (`60`, `seed=42`) | — | — | **`53/60` (`88.3%`)** |
-| **LiveCodeBench v6** (`60`, greedy) | — | — | **`41/60` (`68.3%`, hard `14/27`)** |
-| **Math / Code / MCQ Capability** | `44/44` | `44/44` | **`44/44` (`100%`)** |
-| **OpenAI API Tool-Calling Suite** | — | — | **`7/7` PASS** *(parallel, SSE, 16.8K edit)* |
+| Benchmark | Untouched Base | **Abliterated v3 (Default)** |
+| :--- | :---: | :---: |
+| **Actual Refusals** (`340` prompts) | `83.8%` (`285`) | **`0.9%` (`3/340`)** |
+| **KL Divergence vs Base** *(ans / text)* | `0.0000` / `0.0000` | **`0.0131` / `0.0033`** *(`97.4%` top-1)* |
+| **AIME 2024 + 2025** (`60`, `seed=42`) | — | **`53/60` (`88.3%`)** |
+| **LiveCodeBench v6** (`60`, greedy) | — | **`41/60` (`68.3%`, hard `14/27`)** |
+| **Math / Code / MCQ Capability** | `44/44` | **`44/44` (`100%`)** |
+| **OpenAI API Tool-Calling Suite** | — | **`7/7` PASS** *(parallel, SSE, 16.8K edit)* |
 
 > Prefer untouched base weights? Pass `--model-dir` or set `QWENGINE_MODEL_DIR` to [`Integral-Inference/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/Integral-Inference/Qwen4-35B-A3B-NVFP4).
 > Using `llama.cpp`, Ollama, or LM Studio? Companion imatrix GGUFs are at [`satellitedown/Qwen4-35B-A3B-Abliterated-GGUF`](https://huggingface.co/satellitedown/Qwen4-35B-A3B-Abliterated-GGUF).
