@@ -58,6 +58,26 @@
         "CMAKE_BUILD_WITH_INSTALL_RPATH": "ON",
         "CMAKE_INSTALL_RPATH": "$ORIGIN/../../.cuda-toolkit/nvidia/cu13/lib"
       }
+    },
+    {
+      "name": "spark",
+      "displayName": "DGX Spark (GB10 sm_121a) using system CUDA toolkit",
+      "binaryDir": "${sourceDir}/build",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_CUDA_ARCHITECTURES": "121a",
+        "CMAKE_CUDA_COMPILER": "/usr/local/cuda/bin/nvcc",
+        "QWENGINE_BUILD_TESTS": "OFF",
+        "QWENGINE_BUILD_BENCH": "ON"
+      }
+    },
+    {
+      "name": "spark-dev",
+      "displayName": "DGX Spark (GB10 sm_121a) with tests and benchmarks",
+      "inherits": "spark",
+      "cacheVariables": {
+        "QWENGINE_BUILD_TESTS": "ON"
+      }
     }
   ],
   "buildPresets": [
@@ -66,7 +86,9 @@
     { "name": "release-sm86", "configurePreset": "release-sm86" },
     { "name": "dev-sm86", "configurePreset": "dev-sm86" },
     { "name": "release-sm89", "configurePreset": "release-sm89" },
-    { "name": "install", "configurePreset": "install" }
+    { "name": "install", "configurePreset": "install" },
+    { "name": "spark", "configurePreset": "spark" },
+    { "name": "spark-dev", "configurePreset": "spark-dev" }
   ],
   "testPresets": [
     {
@@ -77,6 +99,11 @@
     {
       "name": "dev-sm86",
       "configurePreset": "dev-sm86",
+      "output": { "outputOnFailure": true }
+    },
+    {
+      "name": "spark-dev",
+      "configurePreset": "spark-dev",
       "output": { "outputOnFailure": true }
     }
   ]

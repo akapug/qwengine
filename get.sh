@@ -10,8 +10,8 @@ main() {
   local repo=https://github.com/satellitedown/qwengine.git
   local dir="${QWENGINE_DIR:-$HOME/qwengine}"
 
-  if [[ "$(uname -s)" != Linux || "$(uname -m)" != x86_64 ]]; then
-    echo "This installer needs Linux x86_64 with an NVIDIA GPU (>= 24 GB VRAM: RTX 3090 / 4090 / 5090)." >&2
+  if [[ "$(uname -s)" != Linux || ( "$(uname -m)" != x86_64 && "$(uname -m)" != aarch64 ) ]]; then
+    echo "This installer needs Linux x86_64 or aarch64 with an NVIDIA GPU (>= 24 GB VRAM: RTX 3090 / 4090 / 5090 or DGX Spark GB10)." >&2
     exit 1
   fi
   if ! command -v git >/dev/null; then

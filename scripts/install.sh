@@ -93,7 +93,7 @@ existing_parent() {
 
 # ---- checks before any change ----------------------------------------------------------------------
 
-[[ "$(uname -s)" == Linux && "$(uname -m)" == x86_64 ]] || fail 'qwengine requires Linux x86_64 with an NVIDIA GPU (>= 24 GB VRAM, Ampere sm_80/86, Ada sm_89, Hopper sm_90, or Blackwell sm_100/120a).'
+[[ "$(uname -s)" == Linux && ( "$(uname -m)" == x86_64 || "$(uname -m)" == aarch64 ) ]] || fail 'qwengine requires Linux x86_64 or aarch64 with an NVIDIA GPU (>= 24 GB VRAM, Ampere sm_80/86, Ada sm_89, Hopper sm_90, or Blackwell sm_100/120a/121a).'
 if [[ "$MODE" != detect ]]; then
   for command in git curl; do
     command -v "$command" >/dev/null || fail "Missing $command. Install it, or run bash setup.sh and choose 1."
@@ -103,6 +103,7 @@ fi
 
 map_cc_to_arch() {
   case "$1" in
+    12.1) printf '121a' ;;
     12.0) printf '120a' ;;
     10.0) printf '100a' ;;
     9.0)  printf '90a' ;;
@@ -115,6 +116,7 @@ map_cc_to_arch() {
 
 arch_label() {
   case "$1" in
+    121a|121)      printf 'Blackwell sm_%s (DGX Spark GB10)' "$1" ;;
     120a|120)      printf 'Blackwell sm_%s (RTX 5090 / RTX PRO 6000)' "$1" ;;
     100a|100)      printf 'Blackwell sm_%s (B200 / GB200)' "$1" ;;
     90a|90)        printf 'Hopper sm_%s (H100 / H200)' "$1" ;;
@@ -132,7 +134,7 @@ validate_cuda_arch_list() {
   read -r -a _entries <<< "$list"
   (( ${#_entries[@]} > 0 )) || return 1
   for entry in "${_entries[@]}"; do
-    [[ "$entry" =~ ^(80|86|89|90|90a|100|100a|120|120a)(-(real|virtual))?$ ]] || return 1
+    [[ "$entry" =~ ^(80|86|89|90|90a|100|100a|120|120a|121|121a)(-(real|virtual))?$ ]] || return 1
   done
   return 0
 }
@@ -145,6 +147,8 @@ DETECTED_GPU_MIB=0
 DETECTED_ARCH=""
 driver_major=0
 
+GPU_ARCH="120a"
+USE_SYSTEM_CUDA="${QWENGINE_USE_SYSTEM_CUDA:-0}"
 if [[ "$MODE" != download ]]; then
   if [[ "$MODE" != detect ]]; then
     CXX_COMMAND="${CXX:-c++}"
@@ -162,6 +166,9 @@ if [[ "$MODE" != download ]]; then
     fail "NVIDIA driver $driver is too old: qwengine is built with CUDA 13, which needs driver $MIN_DRIVER or newer. Update the driver, then rerun."
   fi
 
+  # Unified-memory GPUs (e.g. DGX Spark GB10) report [N/A] for memory.total in nvidia-smi.
+  sys_mem_mib="$(awk '/^MemTotal:/ {printf "%d", $2 / 1024}' /proc/meminfo 2>/dev/null || echo 0)"
+
   # Pick the best matching GPU (respecting a single numeric CUDA_VISIBLE_DEVICES if set, else
   # highest supported compute capability, breaking ties by highest VRAM).
   preferred_idx=""
@@ -177,7 +184,9 @@ if [[ "$MODE" != download ]]; then
     mem="${mem#"${mem%%[![:space:]]*}"}"; mem="${mem%"${mem##*[![:space:]]}"}"
     [[ -n "$preferred_idx" && "$idx" != "$preferred_idx" ]] && continue
     mem_int="${mem%%.*}"
-    [[ "$mem_int" =~ ^[0-9]+$ ]] || mem_int=0
+    if [[ ! "$mem_int" =~ ^[0-9]+$ ]]; then
+      mem_int="$sys_mem_mib"
+    fi
     mapped="$(map_cc_to_arch "$cc")"
     score=0
     if [[ -n "$mapped" ]]; then
@@ -211,10 +220,10 @@ if [[ "$MODE" != download ]]; then
 
   if [[ -n "$requested_arch" && "$requested_arch" != auto ]]; then
     validate_cuda_arch_list "$requested_arch" \
-      || fail "Invalid QWENGINE_CUDA_ARCH='$requested_arch' (expected auto, 86, 89, 120a, 90a, 80, or a semicolon-separated list like '86;89;120a')."
+      || fail "Invalid QWENGINE_CUDA_ARCH='$requested_arch' (expected auto, 86, 89, 120a, 121a, 90a, 80, or a semicolon-separated list like '86;89;120a')."
     CUDA_ARCH="$requested_arch"
     case "$CUDA_ARCH" in
-      120a|120|100a|100|90a|90|80) VRAM_TIER="32g" ;;
+      121a|121|120a|120|100a|100|90a|90|80) VRAM_TIER="32g" ;;
       86|89)
         if [[ "$DETECTED_ARCH" == "$CUDA_ARCH" && "$detected_tier" == 32g ]]; then
           VRAM_TIER="32g"
@@ -298,7 +307,7 @@ if [[ "$MODE" != download ]]; then
   fi
 
   if [[ -z "$DETECTED_ARCH" || "$DETECTED_GPU_MIB" -lt "$MIN_GPU_MIB" ]]; then
-    warn_msg="$(printf 'Detected GPU %s (compute %s, %d MiB VRAM) is below the recommended minimum (Ampere sm_80/86, Ada sm_89, Hopper sm_90, or Blackwell sm_100/120a with >= 24 GB VRAM; weights + runtime need ~21.7 GiB on 24 GB cards).' \
+    warn_msg="$(printf 'Detected GPU %s (compute %s, %d MiB VRAM) is below the recommended minimum (Ampere sm_80/86, Ada sm_89, Hopper sm_90, or Blackwell sm_100/120a/121a with >= 24 GB VRAM; weights + runtime need ~21.7 GiB on 24 GB cards).' \
       "${DETECTED_GPU_NAME:-unknown}" "${DETECTED_GPU_CC:-?}" "$DETECTED_GPU_MIB")"
     if [[ "$MODE" == detect ]]; then
       printf 'Warning: %s\n' "$warn_msg" >&2
@@ -731,28 +740,34 @@ else
   printf '\nInstalling the build tools (%s) and huggingface_hub into .tools/venv/...\n' "${BUILD_TOOLS[*]}"
   "$UV" pip install --python "$PYTHON" 'huggingface_hub[hf_xet]' "${BUILD_TOOLS[@]}"
 
-  printf '\nInstalling the CUDA %s toolkit and cuBLAS into .cuda-toolkit/ (about 2 GB on first install)...\n' "$CUDA_VERSION"
-  [[ ! -L "$ROOT/.cuda-toolkit" ]] || fail 'Refusing to modify a symlinked .cuda-toolkit directory.'
-  "$UV" pip install --python "$PYTHON" --target "$ROOT/.cuda-toolkit" --no-deps "${CUDA_PACKAGES[@]}"
+  if [[ "$USE_SYSTEM_CUDA" == 1 ]]; then
+    CUDA_HOME="${CUDA_HOME_OVERRIDE:-/usr/local/cuda}"
+    [[ -x "$CUDA_HOME/bin/nvcc" ]] || fail "System CUDA toolkit not found at $CUDA_HOME/bin/nvcc."
+    printf '\nUsing system CUDA toolkit at %s (%s)\n' "$CUDA_HOME" "$("$CUDA_HOME/bin/nvcc" --version | awk '/release/ {print $5, $6}')"
+  else
+    printf '\nInstalling the CUDA %s toolkit and cuBLAS into .cuda-toolkit/ (about 2 GB on first install)...\n' "$CUDA_VERSION"
+    [[ ! -L "$ROOT/.cuda-toolkit" ]] || fail 'Refusing to modify a symlinked .cuda-toolkit directory.'
+    "$UV" pip install --python "$PYTHON" --target "$ROOT/.cuda-toolkit" --no-deps "${CUDA_PACKAGES[@]}"
 
-  ensure_link() {
-    local target="$1" link="$2"
-    if [[ -e "$link" || -L "$link" ]]; then
-      [[ "$link" -ef "$(dirname -- "$link")/$target" ]] || fail "Unexpected CUDA layout at $link. Move it aside and rerun; it was not overwritten."
-    else
-      ln -s "$target" "$link"
-    fi
-  }
-  ensure_link lib "$CUDA_HOME/lib64"
-  ensure_link libcudart.so.13 "$CUDA_HOME/lib/libcudart.so"
-  ensure_link libcublas.so.13 "$CUDA_HOME/lib/libcublas.so"
-  ensure_link libcublasLt.so.13 "$CUDA_HOME/lib/libcublasLt.so"
-  for file in bin/nvcc include/cuda_runtime.h include/cuda_fp8.h include/cublasLt.h include/nvtx3/nvToolsExt.h \
-    include/crt/host_config.h include/cccl/cuda/std/version nvvm/libdevice/libdevice.10.bc lib/libcudart.so.13 \
-    lib/libcublas.so.13 lib/libcublasLt.so.13; do
-    [[ -f "$CUDA_HOME/$file" ]] || fail "Incomplete CUDA toolkit: $file is missing. Rerun the installation."
-  done
-  [[ "$("$CUDA_HOME/bin/nvcc" --version)" == *"V$CUDA_VERSION"* ]] || fail "The private nvcc is not CUDA $CUDA_VERSION."
+    ensure_link() {
+      local target="$1" link="$2"
+      if [[ -e "$link" || -L "$link" ]]; then
+        [[ "$link" -ef "$(dirname -- "$link")/$target" ]] || fail "Unexpected CUDA layout at $link. Move it aside and rerun; it was not overwritten."
+      else
+        ln -s "$target" "$link"
+      fi
+    }
+    ensure_link lib "$CUDA_HOME/lib64"
+    ensure_link libcudart.so.13 "$CUDA_HOME/lib/libcudart.so"
+    ensure_link libcublas.so.13 "$CUDA_HOME/lib/libcublas.so"
+    ensure_link libcublasLt.so.13 "$CUDA_HOME/lib/libcublasLt.so"
+    for file in bin/nvcc include/cuda_runtime.h include/cuda_fp8.h include/cublasLt.h include/nvtx3/nvToolsExt.h \
+      include/crt/host_config.h include/cccl/cuda/std/version nvvm/libdevice/libdevice.10.bc lib/libcudart.so.13 \
+      lib/libcublas.so.13 lib/libcublasLt.so.13; do
+      [[ -f "$CUDA_HOME/$file" ]] || fail "Incomplete CUDA toolkit: $file is missing. Rerun the installation."
+    done
+    [[ "$("$CUDA_HOME/bin/nvcc" --version)" == *"V$CUDA_VERSION"* ]] || fail "The private nvcc is not CUDA $CUDA_VERSION."
+  fi
 
   probe_arch="${CUDA_ARCH##*;}"
   probe_arch="${probe_arch%-real}"
@@ -777,12 +792,12 @@ else
   done
   rm -rf -- "$probe"
   if [[ -z "$NVCC_HOST" ]]; then
-    [[ -z "${CUDAHOSTCXX:-}" ]] || fail "CUDA $CUDA_VERSION cannot compile C++20 with CUDAHOSTCXX=$CUDAHOSTCXX."
-    [[ -z "${CXX:-}" ]] || fail "CUDA $CUDA_VERSION cannot compile C++20 with CXX=$CXX. Set CUDAHOSTCXX to a GCC up to 16, or unset CXX, then rerun."
-    fail "No C++20 host compiler that CUDA $CUDA_VERSION accepts (GCC up to 16). Install one (for example g++-14 on Debian/Ubuntu) or set CUDAHOSTCXX, then rerun."
+    [[ -z "${CUDAHOSTCXX:-}" ]] || fail "CUDA cannot compile C++20 with CUDAHOSTCXX=$CUDAHOSTCXX."
+    [[ -z "${CXX:-}" ]] || fail "CUDA cannot compile C++20 with CXX=$CXX. Set CUDAHOSTCXX to a GCC up to 16, or unset CXX, then rerun."
+    fail "No C++20 host compiler that CUDA accepts (GCC up to 16). Install one (for example g++-14 on Debian/Ubuntu) or set CUDAHOSTCXX, then rerun."
   fi
   CXX_PATH="$(command -v "${CXX:-$NVCC_HOST}")"
-  printf 'CUDA host compiler: %s\n' "$NVCC_HOST"
+  printf 'CUDA host compiler: %s (target %s)\n' "$NVCC_HOST" "$CUDA_ARCH"
 
   available_kib="$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)"
   jobs=$(( available_kib / (2 * 1048576) ))
@@ -791,10 +806,22 @@ else
 
   [[ ! -L "$BUILD" ]] || fail "Refusing to modify a symlinked build directory: $BUILD."
   printf '\nBuilding qwengine for CUDA arch %s (%d parallel jobs) into build-install/; the first build takes a few minutes...\n' "$CUDA_ARCH" "$jobs"
+  cmake_cuda_args=(
+    -DCMAKE_CUDA_ARCHITECTURES="$CUDA_ARCH"
+    -DCMAKE_MAKE_PROGRAM="$TOOLS/bin/ninja"
+    -DCMAKE_C_COMPILER="$CC_PATH"
+    -DCMAKE_CXX_COMPILER="$CXX_PATH"
+    -DCMAKE_CUDA_HOST_COMPILER="$NVCC_HOST"
+  )
+  if [[ "$USE_SYSTEM_CUDA" == 1 ]]; then
+    cmake_cuda_args+=(
+      -DCMAKE_CUDA_COMPILER="$CUDA_HOME/bin/nvcc"
+      -DCUDAToolkit_ROOT="$CUDA_HOME"
+      -DCMAKE_BUILD_WITH_INSTALL_RPATH=OFF
+    )
+  fi
   if ! (cd "$ROOT" && "$TOOLS/bin/cmake" --preset install --log-level=WARNING \
-    -DCMAKE_CUDA_ARCHITECTURES="$CUDA_ARCH" \
-    -DCMAKE_MAKE_PROGRAM="$TOOLS/bin/ninja" -DCMAKE_C_COMPILER="$CC_PATH" -DCMAKE_CXX_COMPILER="$CXX_PATH" \
-    -DCMAKE_CUDA_HOST_COMPILER="$NVCC_HOST" >/dev/null); then
+    "${cmake_cuda_args[@]}" >/dev/null); then
     fail 'Configuring the C++ build failed; see the error above. If build-install was configured in another folder or with other compilers, move it aside and rerun; it was not deleted.'
   fi
   (cd "$ROOT" && "$TOOLS/bin/cmake" --build --preset install --parallel "$jobs") \
