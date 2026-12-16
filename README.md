@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="assets/qwengine-2.0-preview.png" alt="qwengine 2.0 — 1,618 tok/s decode, 32K pp/s prefill, 2.1s load" width="100%" />
+
 # qwengine 2.0
 
 **High-throughput C++20 / CUDA inference engine for Qwen4-35B-A3B (NVFP4) on NVIDIA Blackwell, Ada, and Ampere GPUs.**
