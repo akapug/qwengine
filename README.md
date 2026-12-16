@@ -1,105 +1,81 @@
 <div align="center">
 
-<img src="assets/qwengine-2.0-preview.png" alt="qwengine 2.0 — 1,618 tok/s decode, 32K pp/s prefill, 2.1s load" width="100%" />
+<img src="assets/qwengine-2.0-preview.png" alt="qwengine — 1,618 tok/s decode, 32K pp/s prefill, 2.1s load" width="100%" />
 
-# qwengine 2.0
+# qwengine
 
-**High-throughput C++20 / CUDA inference engine for Qwen4-35B-A3B (NVFP4) on NVIDIA Blackwell, Ada, and Ampere GPUs.**
+**High-throughput C++20 / CUDA inference engine for Qwen4-35B-A3B (NVFP4) on NVIDIA Blackwell, Ada, Ampere, and DGX Spark GPUs.**
 
-[![Release](https://img.shields.io/badge/Version-2.0-00C853.svg?style=flat-square)](#whats-new-in-qwengine-20)
+[![Version](https://img.shields.io/badge/Version-2.1-00C853.svg?style=flat-square)](#whats-new)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg?style=flat-square)](LICENSE)
-[![CUDA](https://img.shields.io/badge/CUDA-13.4+-76B900.svg?style=flat-square&logo=nvidia&logoColor=white)](#requirements)
-[![Architecture](https://img.shields.io/badge/Arch-sm__86_|_sm__89_|_sm__120a-111111.svg?style=flat-square)](#requirements)
+[![CUDA](https://img.shields.io/badge/CUDA-13.4+-76B900.svg?style=flat-square&logo=nvidia&logoColor=white)](#supported-gpus)
+[![Architecture](https://img.shields.io/badge/Arch-sm__86_|_sm__89_|_sm__120a_|_sm__121a-111111.svg?style=flat-square)](#supported-gpus)
 [![NVFP4 Model](https://img.shields.io/badge/%F0%9F%A4%97-NVFP4_v3_Model-FFD21E.svg?style=flat-square)](https://huggingface.co/satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated)
 [![GGUF Models](https://img.shields.io/badge/%F0%9F%A4%97-Imatrix_GGUFs-FFD21E.svg?style=flat-square)](https://huggingface.co/satellitedown/Qwen4-35B-A3B-Abliterated-GGUF)
 
-[What's New in 2.0](#whats-new-in-qwengine-20) · [Quick Start](#quick-start) · [Features](#features) · [Benchmarks](#benchmarks) · [Recurrent Looping (`--loop`)](#recurrent-depth-looping---loop) · [Model Quality](#default-checkpoint-v3) · [Developer Guide](#developer-guide)
-
-<br/>
-
-| RTX 5090 Prefill | RTX 5090 / 4090 / 3090 Peak Decode | Cold Load Time | Actual Refusals (v3) |
-| :---: | :---: | :---: | :---: |
-| **31.8K–32.0K tok/s** | **1,618 / 843 / 506 tok/s** | **~2.1 s** (`2.6 s` ready) | **0.9%** (`3/340`) |
+[Quick Start](#quick-start) · [Benchmarks](#benchmarks) · [Model Quality](#model-quality-abliterated-v3) · [Features](#features) · [Supported GPUs](#supported-gpus) · [Developer Guide](#developer-guide)
 
 </div>
 
 ---
 
-## What's New in qwengine 2.0
+## What's New
 
-A major, **100% lossless** performance and systems overhaul across prefill, decode, speculation, startup, and memory:
-
-- **~2.5× faster prefill (`31.8K–32.0K tok/s` default FP8 on RTX 5090):** 1×64 block-scaled FP8 `m16n8k32` GEMMs with overlapped `cp.async` tail, 2-term residual NVFP4 grouped MoE prefill (`1.88×`), Tensor Core BF16 GDN prefill (`5.2×`), native FP8 E4M3 `QK^T` + 4-query dense QSA prefill, fused 12-bit radix QSA indexer, and VRAM-staged async mid-prefill snapshots.
-- **+35% to +55% faster decode (`405 tok/s` plain · `1,100 tok/s` uncached · `1,618 tok/s` cached coding · `912 tok/s` sampled):** software-pipelined FP8 SIMT + exact `T=1..8` CUDA graphs (`C3/C5/C6/C7`), NVFP4-quantized DFlash2 MLP & `o_proj` (`-88 MiB` VRAM), greedy confidence-adaptive verify trimming, threshold-bounded top-20 sampling, fused GDN gating, 19.2 KB 3-CTA/SM K8V8 QSA decode, and a bounded cross-request suffix cache.
-- **~2× faster startup (`~4.5 s → 2.1 s` load / `2.6 s` ready):** parallel double-buffered safetensors loader + idle-only zero-copy PLE page-cache prewarm + async work-stealing PLE gather overlapped behind Layer 0.
-- **Smarter memory & agent caching:** CUDA VMM demand-paged KV cache (`-1.32 GiB` startup VRAM at 128K) + `--ctx auto`, multi-branch full KV/GDN prefix cache for diverging agent turns, opt-in disk-backed persistent KV prefix cache (`--kv-cache-dir`), and opt-in FLy entropy-gated relaxed speculation (`--spec-relaxed`).
-- **Ampere / Ada upgrades:** fused Q/K norm + RoPE + KV append across `K8V4`, `K4V4`, and `BF16` (`-20%` stage) and portable PRMT NVFP4 codecs for `sm_86`/`sm_89`.
+- **~2.5× faster prefill & +35–55% faster decode** — up to **32,034 tok/s** prefill and **1,618 tok/s** decode on a single RTX 5090, **100% lossless** out of the box.
+- **~2× faster startup & lower VRAM** — loads in **~2.1 s** (`2.6 s` ready) with demand-paged KV cache (`--ctx auto`, `-1.32 GiB` startup VRAM at 128K).
+- **Native Vision (`Qwen4-VL`)** — send images/screenshots via OpenAI `image_url` (`--no-vision` to save `0.83 GiB` VRAM on text-only setups).
+- **DMTP & DGX Spark (`GB10`)** — native **DMTP** drafter support (`+8–13%` faster at 256K context) and **DGX Spark (`sm_121a`, `aarch64`)** support.
+- **Agent-ready caching & tool calls** — multi-branch prefix cache, opt-in disk KV cache (`--kv-cache-dir`), and resilient parallel tool-call recovery.
 
 ---
 
 ## Quick Start
 
-Install `qwengine` with a self-contained private CUDA 13.4 toolchain, the pinned NVFP4 checkpoint (`46.1 GB`), and the **DFlash2** speculative drafter (`0.8 GB`, auto-enabled out of the box):
+One command installs a private CUDA 13.4 toolchain, auto-detects your GPU, builds the server, and downloads the pinned NVFP4 checkpoint + **DFlash2** drafter (auto-enabled):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/satellitedown/qwengine/main/get.sh | bash
 ```
 
-Select **1** to build and download the model, then **5** to install the `qwengine` CLI:
+Pick **1** to install + download, then **5** to add the `qwengine` CLI:
 
 ```bash
-qwengine start    # start OpenAI-compatible server on http://127.0.0.1:8004/v1
+qwengine start    # OpenAI + Anthropic API on http://127.0.0.1:8004/v1
 qwengine status   # check /health, /v1/models, and GPU memory
 qwengine logs -f  # stream server logs
 qwengine stop     # stop server and free VRAM
-qwengine update   # pull updates, rebuild, and delta-download only changed shards
+qwengine update   # pull updates, rebuild, and delta-download changed shards only
 ```
-
-### Requirements
-
-- **GPU:** NVIDIA GPU with >= 24 GB VRAM and driver >= 580 (CUDA 13.4):
-  - **Blackwell (`sm_120a`, >= 32 GB):** RTX 5090 / RTX PRO 6000 — native FP4/FP8/cluster/PDL kernels, `256K` default context (`23.85 GiB` VRAM)
-  - **Ada (`sm_89`, 24–48 GB):** RTX 4090 / L40S — native FP8 + bit-exact PRMT NVFP4 decode, `64K` default context on 24 GB (`20.91 GiB` VRAM with DFlash2; full `256K` `k8v8` fits at `22.45 GiB` with `--prefill-chunk 512`)
-  - **Ampere (`sm_86`, 24–48 GB):** RTX 3090 / 3090 Ti / RTX A6000 — Ampere BF16/FP16 MMA + bit-exact PRMT NVFP4 & fast FP8 decode, `64K` default context on 24 GB (`20.91 GiB` with DFlash2; `128K` `k8v4` at `21.32 GiB`; full `256K` `k8v8` at `22.45 GiB` with `--prefill-chunk 512`)
-  - The installer (`bash setup.sh`) auto-detects your GPU and lets you confirm or pick a target (`QWENGINE_CUDA_ARCH=auto|86|89|120a`).
-- **RAM:** >= 32 GB (64 GB recommended on 24–32 GB GPUs; 48–96+ GB GPUs automatically hold the 19.1 GiB PLE table in VRAM)
-- **OS:** Linux `x86_64`
-
----
-
-## Features
-
-| Capability | Details |
-| :--- | :--- |
-| **Zero-Conversion Loading** | Parallel double-buffered loader reads Hugging Face NVFP4 safetensors directly in **~2.1 s** (`2.6 s` runtime ready) with all 10,240 MoE experts resident in VRAM. |
-| **Native DFlash2 Speculation** | Auto-downloaded 5-layer block-diffusion drafter (NVFP4 MLP + `o_proj`, confidence-adaptive verify, cross-request suffix cache) reaching **506 tok/s** (3090), **644–843 tok/s** (4090), and **1,100–1,618 tok/s** (5090); built-in MTP fallback when disabled. |
-| **Demand-Paged 256K Context** | CUDA VMM demand-paged KV cache + `--ctx auto` (`20.67 GiB` at startup, `-1.32 GiB` saved at 128K); fits full `256K` on 24–32 GB GPUs and auto-loads VRAM-resident PLE on 48–96+ GB GPUs. |
-| **Multi-Branch & Disk Prefix Cache** | Full KV/GDN prefix snapshots across diverging agent branches, VRAM-staged async mid-prefill snapshots, and opt-in disk persistence across restarts via `--kv-cache-dir`. |
-| **Recurrent Looping (`--loop`)** | Native CUDA-graphed `T=2/3` Open-Channel v4 loop bridges (`22.8 MiB`) with DFlash2 & prefix-cache reuse; off by default. |
-| **OpenAI & Anthropic APIs** | Streaming SSE `/v1/chat/completions` and `/v1/messages` (Claude Code compatible), `reasoning_effort` (`xhigh`/`high`/`low`/`off`), tool calling, and opt-in `--spec-relaxed`. |
-| **Delta Model Upgrades** | `qwengine update` hashes local shards and downloads only changed files (~14.8 GB instead of 46.1 GB). |
 
 ---
 
 ## Benchmarks
 
-Measured on a single **NVIDIA GeForce RTX 5090** (`sm_120a`, CUDA 13.4, `--kv k8v8 --dense fp8 --prefill-chunk 4096`, **qwengine 2.0**):
+<div align="center">
+<img src="assets/benchmarks-overview.png" alt="qwengine GPU decode speed, prefill speedup, and Abliterated v3 quality" width="100%" />
+</div>
 
-| Decode Workload | No Spec | DFlash2 (`auto`, uncached) | DFlash2 (`auto`, suffix cache) |
+<br/>
+
+### RTX 5090 (`sm_120a`, 32 GB, `--kv k8v8 --dense fp8 --prefill-chunk 4096`)
+
+| Workload | No Spec | DFlash2 (`auto`, uncached) | DFlash2 (`auto`, suffix cache) |
 | :--- | :---: | :---: | :---: |
 | `coding-turn1` (greedy) | — | **1,100 tok/s** | **1,618 tok/s** |
 | `coding-turn2` (greedy) | — | **720 tok/s** *(861 w/ A16 prefill)* | **1,592 tok/s** |
-| `coding-turn1` (sampled) | — | **912 tok/s** | — |
-| `coding-turn2` (sampled) | — | **820 tok/s** | — |
+| `coding-turn1` / `turn2` (sampled) | — | **912 / 820 tok/s** | — |
 | `pp512 + tg256` (plain) | **405 tok/s** | — | — |
 
 | Prefill Scaling (`k8v8`, FP8 default) | `pp512` | `pp1024` | `pp2048` | `pp4096` | `pp8192` | `pp12288` |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **RTX 5090 (`qwengine 2.0`)** | 17,468 tok/s | 26,036 tok/s | **31,750 tok/s** | **31,770 tok/s** | **31,082 tok/s** | **32,034 tok/s** |
+| **RTX 5090** | 17,468 tok/s | 26,036 tok/s | **31,750 tok/s** | **31,770 tok/s** | **31,082 tok/s** | **32,034 tok/s** |
 
-> Uncached rows set `QWENGINE_SUFFIX_CACHE=0` to isolate pure DFlash2 throughput; default suffix caching is enabled out of the box and accelerates repeated/agentic coding patterns up to **1,618 tok/s**. All default modes are 100% lossless (`2.09 s` base load + `0.16 s` DFlash2 = `2.6 s` runtime ready).
+> All default modes are **100% lossless** (exact speculative verification). Suffix caching is enabled by default for repeated/agentic coding patterns (`QWENGINE_SUFFIX_CACHE=0` isolates pure DFlash2).
 
-Measured on a single **NVIDIA GeForce RTX 4090** (`sm_89`, 24 GB, CUDA 13.4, `--kv k8v8 --dense fp8 --ctx 65536 --prefill-chunk 2048`):
+<details>
+<summary><strong>RTX 4090, RTX 3090 &amp; DGX Spark (GB10) Benchmarks</strong></summary>
+
+#### RTX 4090 (`sm_89`, 24 GB, `--ctx 65536 --prefill-chunk 2048 --kv k8v8`)
 
 | Workload | No Spec (`20.53 GiB`) | MTP (`21.14 GiB`) | DFlash2 (`20.91 GiB`) |
 | :--- | :---: | :---: | :---: |
@@ -108,79 +84,88 @@ Measured on a single **NVIDIA GeForce RTX 4090** (`sm_89`, 24 GB, CUDA 13.4, `--
 | `pp4096 + tg256` | 214 tok/s *(11.3K pp/s)* | 354 tok/s | **528 tok/s** *(11.1K pp/s)* |
 | `pp32768 + tg256` | 213 tok/s *(11.0K pp/s)* | **843 tok/s** | **835 tok/s** *(10.8K pp/s)* |
 
-Measured on a single **NVIDIA GeForce RTX 3090** (`sm_86`, 24 GB, CUDA 13.4, `--kv k8v8 --dense fp8 --ctx 65536 --prefill-chunk 2048`):
+#### RTX 3090 (`sm_86`, 24 GB, `--ctx 65536 --prefill-chunk 2048 --kv k8v8`)
 
 | Workload | No Spec (`20.53 GiB`) | MTP (`21.14 GiB`) | DFlash2 (`20.91 GiB`) |
 | :--- | :---: | :---: | :---: |
 | `coding-turn1` (greedy) | 177 tok/s | 330 tok/s | **506 tok/s** |
 | `coding-turn2` (greedy) | 180 tok/s | 313 tok/s | **320 tok/s** |
-| `pp1024 + tg256` | 184 tok/s *(4.9K pp/s)* | — | — |
 | `pp4096 + tg256` | 178 tok/s *(5.0K pp/s)* | — | — |
-| `pp16384 + tg256` | 174 tok/s *(4.9K pp/s)* | — | — |
 
-> On 24 GB cards (RTX 3090 / 4090), DFlash2 automatically keeps its `242.5 MiB` selector codebooks in pinned host memory (`256.4 MiB` VRAM total), fitting **full `256K` `k8v8` + DFlash2** at **`22.45 GiB`** (`--ctx 262144 --prefill-chunk 512 --kv k8v8`) or **`128K` `k8v4` + DFlash2** at **`21.32 GiB`** (`--ctx 131072 --prefill-chunk 2048 --kv k8v4`).
+#### NVIDIA DGX Spark (`GB10 sm_121a`, `aarch64`, 128 GB unified memory)
 
----
-
-## Recurrent-Depth Looping (`--loop`)
-
-Recurrent-depth looping executes middle layers multiple passes per token using a **22.8 MiB** zero-LoRA Open-Channel v4 bridge (compatible with [`sliderforthewin/Looped-Qwen4-35B-A3B`](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B) `mlx`/`sushi` sidecars). **Off by default (`T=1`)** and toggleable anytime.
-
-### Enable or Disable
-
-```bash
-# Enable T=3 looping on the background server (or T=2 for lower latency)
-QWENGINE_LOOP_DIR=/path/to/loop-adapter QWENGINE_LOOP_DEPTH=3 qwengine restart
-
-# Disable looping (return to standard T=1)
-unset QWENGINE_LOOP_DIR QWENGINE_LOOP_DEPTH && qwengine restart
-```
-
-> To persist looping across restarts, add `QWENGINE_LOOP_DIR` and `QWENGINE_LOOP_DEPTH=3` (and optionally `QWENGINE_LOOP_CD_OMEGA=0.15`) to `~/.config/qwengine/env`. Remove them or set `QWENGINE_LOOP_DEPTH=1` to disable.
-
-### Depth Trade-Offs (RTX 5090 + DFlash2)
-
-| Mode | Adapter VRAM | 256K Ctx VRAM | `coding-turn1` | Long-Reasoning Decode |
-| :--- | :---: | :---: | :---: | :---: |
-| `T=1` *(off, default)* | `0 MiB` | `23.85 GiB` | `718 tok/s` | `650–715 tok/s` |
-| `T=2` | `22.5 MiB` | `25.39 GiB` | `672 tok/s` | `~530 tok/s` |
-| `T=3` | `22.8 MiB` | `26.54 GiB` | `558 tok/s` | `410–450 tok/s` |
-
----
-
-## Default Checkpoint (v3)
-
-`qwengine` pins [`satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated`](https://huggingface.co/satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated) (**v3 Ultra-Low Refusal**), editing only 7 BF16 Gated DeltaNet matrices while keeping all 10,240 NVFP4 routed experts and the 21.3 GB FP8 PLE/MTP shard byte-identical to [`Integral-Inference/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/Integral-Inference/Qwen4-35B-A3B-NVFP4).
-
-| Held-Out Benchmark | Untouched Base | Abliterated v1 | **Abliterated v3 (Default)** |
+| Workload | No Spec | MTP | DFlash2 (`auto`) |
 | :--- | :---: | :---: | :---: |
-| **Actual Refusals** (`340` prompts) | `83.8%` (`285`) | `10.0%` (`34`) | **`0.9%` (`3/340`)** *(`2.1%` incl. 4 caps)* |
+| `coding-turn1` (greedy) | 77 tok/s | 143 tok/s | **215 tok/s** |
+| `coding-turn1` (sampled) | — | — | **183 tok/s** |
+| `pp16384 + tg256` | — | — | **288 tok/s** *(3.4K pp/s)* |
+
+> On 24 GB cards (RTX 3090 / 4090), DFlash2 automatically keeps selector codebooks in pinned host RAM (`256.4 MiB` VRAM), fitting **full `256K` `k8v8` + DFlash2** at **`22.45 GiB`** (`--ctx 262144 --prefill-chunk 512 --kv k8v8`) or **`128K` `k8v4`** at **`21.32 GiB`**.
+
+</details>
+
+---
+
+## Model Quality (Abliterated v3)
+
+`qwengine` ships with [`satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated`](https://huggingface.co/satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated) (**v3**), editing only 7 BF16 Gated DeltaNet matrices while keeping all 10,240 NVFP4 experts and the PLE/MTP shard byte-identical to [`Integral-Inference/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/Integral-Inference/Qwen4-35B-A3B-NVFP4).
+
+| Benchmark | Untouched Base | Abliterated v1 | **Abliterated v3 (Default)** |
+| :--- | :---: | :---: | :---: |
+| **Actual Refusals** (`340` prompts) | `83.8%` (`285`) | `10.0%` (`34`) | **`0.9%` (`3/340`)** |
 | **KL Divergence vs Base** *(ans / text)* | `0.0000` / `0.0000` | `0.0289` / `0.0048` | **`0.0131` / `0.0033`** *(`97.4%` top-1)* |
-| **LiveCodeBench v6** (`60`, greedy) | — | — | **`41/60` (`68.3%`, hard `14/27`)** |
 | **AIME 2024 + 2025** (`60`, `seed=42`) | — | — | **`53/60` (`88.3%`)** |
+| **LiveCodeBench v6** (`60`, greedy) | — | — | **`41/60` (`68.3%`, hard `14/27`)** |
 | **Math / Code / MCQ Capability** | `44/44` | `44/44` | **`44/44` (`100%`)** |
 | **OpenAI API Tool-Calling Suite** | — | — | **`7/7` PASS** *(parallel, SSE, 16.8K edit)* |
 
-> Want untouched base weights? Pass `--model-dir` or set `QWENGINE_MODEL_DIR` to [`Integral-Inference/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/Integral-Inference/Qwen4-35B-A3B-NVFP4).
-> Using `llama.cpp`, Ollama, or LM Studio? Companion imatrix GGUFs (`IQ4_XS`, `Q4_K_M`, `Q6_K`, `Q8_0`) are at [`satellitedown/Qwen4-35B-A3B-Abliterated-GGUF`](https://huggingface.co/satellitedown/Qwen4-35B-A3B-Abliterated-GGUF).
+> Prefer untouched base weights? Pass `--model-dir` or set `QWENGINE_MODEL_DIR` to [`Integral-Inference/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/Integral-Inference/Qwen4-35B-A3B-NVFP4).
+> Using `llama.cpp`, Ollama, or LM Studio? Companion imatrix GGUFs are at [`satellitedown/Qwen4-35B-A3B-Abliterated-GGUF`](https://huggingface.co/satellitedown/Qwen4-35B-A3B-Abliterated-GGUF).
+
+---
+
+## Features
+
+| Capability | Details |
+| :--- | :--- |
+| **Fast Speculative Decode** | Auto-enabled **DFlash2** + cross-request suffix cache (`1,100–1,618 tok/s` on 5090); auto-detected **DMTP** support (`+8–13%` at 256K) and built-in **MTP** fallback. |
+| **Native Vision (`Qwen4-VL`)** | Built-in CUDA ViT (`852 MiB`, auto-loaded when present; `--no-vision` to disable), 3D mRoPE, OpenAI `image_url` (PNG/JPEG/WebP), and vision-safe prefix caching. |
+| **Demand-Paged 256K Context** | CUDA VMM KV cache + `--ctx auto` grows VRAM only as context grows; fits full `256K` on 24–32 GB GPUs and auto-loads PLE into VRAM on 48–96+ GB GPUs. |
+| **Multi-Branch & Disk Cache** | Full KV/GDN prefix snapshots across diverging agent sessions + opt-in disk persistence across restarts (`--kv-cache-dir`). |
+| **OpenAI & Anthropic APIs** | Streaming SSE `/v1/chat/completions` and `/v1/messages` (Claude Code compatible), `reasoning_effort` (`xhigh`/`high`/`low`/`off`), tool calling, and opt-in `--spec-relaxed`. |
+| **Recurrent Looping (`--loop`)** | Optional `T=2/3` recurrent-depth loop bridges (`22.8 MiB`) compatible with [`Looped-Qwen4-35B-A3B`](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B); off by default. |
+
+---
+
+## Supported GPUs
+
+Requires Linux (`x86_64` or `aarch64`) or native Windows, >= 24 GB VRAM, driver >= 580 (CUDA 13.4), and >= 32 GB RAM (64 GB recommended on 24–32 GB GPUs). The installer (`bash setup.sh`) auto-detects your GPU or accepts `QWENGINE_CUDA_ARCH=auto|86|89|120a|121a`.
+
+| GPU Family | Arch | Default Profile | Notes |
+| :--- | :---: | :---: | :--- |
+| **RTX 5090 / RTX PRO 6000** | `sm_120a` | `256K` ctx · chunk `4096` · `k8v8` | Native FP4/FP8/PDL kernels; 48–96+ GB GPUs auto-load PLE into VRAM |
+| **RTX 4090 / L40S** | `sm_89` | `64K` ctx · chunk `2048` · `k8v8` | Native FP8 + PRMT NVFP4; full `256K` fits with `--prefill-chunk 512` |
+| **RTX 3090 / 3090 Ti / A6000** | `sm_86` | `64K` ctx · chunk `2048` · `k8v8` | Ampere MMA + PRMT NVFP4; `128K` `k8v4` (`21.3 GiB`) or `256K` `k8v8` |
+| **NVIDIA DGX Spark (GB10)** | `sm_121a` | `256K` ctx · chunk `4096` · `k8v8` | Native Linux `aarch64`, 128 GB unified memory, CUDA 13.0+ (`--preset spark`) |
 
 ---
 
 ## Developer Guide
 
 <details>
-<summary><strong>Manual Build & Tests</strong></summary>
+<summary><strong>Manual Build &amp; Tests (Linux)</strong></summary>
 
 ```bash
-# Release build — Blackwell sm_120a (RTX 5090 / PRO 6000)
+# Blackwell sm_120a (RTX 5090 / PRO 6000) — auto-detects sm_121a on DGX Spark
 cmake --preset release -DCMAKE_CUDA_COMPILER=/opt/cuda/bin/nvcc
 cmake --build build -j
 
-# Release build — Ampere sm_86 (RTX 3090 / 3090 Ti / A6000) or Ada sm_89 (RTX 4090)
-cmake --preset release-sm86 -DCMAKE_CUDA_COMPILER=/opt/cuda/bin/nvcc
-cmake --build --preset release-sm86 -j
+# Ampere sm_86 (RTX 3090) | Ada sm_89 (RTX 4090) | DGX Spark sm_121a
+cmake --preset release-sm86 -DCMAKE_CUDA_COMPILER=/opt/cuda/bin/nvcc && cmake --build --preset release-sm86 -j
+cmake --preset release-sm89 -DCMAKE_CUDA_COMPILER=/opt/cuda/bin/nvcc && cmake --build --preset release-sm89 -j
+cmake --preset spark && cmake --build --preset spark -j
 
-# Unit & GPU kernel tests (use dev-sm86 for sm_86)
+# Build & run all 9 test suites (nvfp4_moe, ple_and_kernels, text_and_spec, dflash2, loop, draft_shape, kv_k4v4, kv_disk_cache, vision)
 cmake --preset dev -DCMAKE_CUDA_COMPILER=/opt/cuda/bin/nvcc
 cmake --build build -j && ctest --preset dev --output-on-failure
 ```
@@ -190,43 +175,31 @@ cmake --build build -j && ctest --preset dev --output-on-failure
 <details>
 <summary><strong>Native Windows Build (no WSL / Docker)</strong></summary>
 
-Requires an RTX 3090 / 4090 / 50-series GPU (`sm_86`, `sm_89`, or `sm_120a`) with a current driver, Python 3.10+, and **Visual Studio 2022 Build Tools** (*Desktop development with C++*). The CUDA 13.4 toolkit comes from NVIDIA's pip wheels pinned in `runtime-manifest.json` into a private `.toolchain\` folder; nothing is installed system-wide.
+Requires an RTX 3090 / 4090 / 50-series GPU (`sm_86`, `sm_89`, or `sm_120a`), Python 3.10+, and **Visual Studio 2022 Build Tools** (*Desktop development with C++*). CUDA 13.4 is installed privately into `.toolchain\`.
 
 ```bat
-:: one time: private CUDA toolkit + CMake/Ninja + cuBLAS import libraries
 powershell -ExecutionPolicy Bypass -File scripts\windows\setup-toolchain.ps1
-
-:: build (auto-detects GPU arch via nvidia-smi, or pass e.g. 86 / 89 / 120a)
 scripts\windows\build.bat
-
-:: serve (download the checkpoint with scripts\download_model.py or huggingface-cli first)
 build\apps\qwengine-serve.exe --model-dir C:\models\Qwen4-35B-A3B-NVFP4-Abliterated ^
-  --dflash-dir C:\models\Qwen4-35B-A3B-NVFP4-Abliterated\dflash2 --ctx 262144 --port 8004
+  --dflash-dir C:\models\Qwen4-35B-A3B-NVFP4-Abliterated\dflash2 --ctx auto --port 8004
 ```
-
-File I/O uses Win32 (`ReadFile` positional reads, `CreateFileMapping` for the PLE table, `VirtualAlloc` for host regions) behind `src/core/sysio.h`; Linux behaviour is unchanged.
 
 </details>
 
 <details>
-<summary><strong>Direct CLI, Server, Loop & Benchmark Flags</strong></summary>
+<summary><strong>Direct Server, CLI, DMTP, Vision &amp; Loop Flags</strong></summary>
 
 ```bash
-# CLI generation (add --loop <dir> --loop-depth 3 to enable looping; --no-thinking to disable thinking)
-./build/apps/qwengine \
-  --model-dir /path/to/qwen4-nvfp4 \
-  --dflash-dir /path/to/qwen4-dflash2 \
-  --reasoning-effort low --max-new 512 --stats \
-  --prompt "Explain how Gated DeltaNet differs from softmax attention."
-
-# HTTP server: OpenAI (GET /health, GET /v1/models, POST /v1/chat/completions) and
-# Anthropic Messages (POST /v1/messages, POST /v1/messages/count_tokens; usable as
-# ANTHROPIC_BASE_URL for Claude Code and other Anthropic-protocol clients)
-# Optional 2.0 flags: --ctx auto | --kv-cache-dir ~/.cache/qwengine-kv | --spec-relaxed 0.5/1.2
+# Server: OpenAI (/v1/chat/completions + image_url) & Anthropic (/v1/messages)
+# Optional flags: --ctx auto | --no-vision | --kv-cache-dir ~/.cache/qwengine-kv | --spec-relaxed 0.5/1.2
+# Point --dflash-dir at a DMTP checkpoint (e.g. saddestmartiian/Qwen4-35B-A3B-Abliterated-v3-dmtp) to auto-enable DMTP
 ./build/apps/qwengine-serve \
   --model-dir /path/to/qwen4-nvfp4 \
   --dflash-dir /path/to/qwen4-dflash2 \
   --host 127.0.0.1 --port 8004 --ctx auto
+
+# Enable recurrent-depth looping (T=2 or T=3; off by default)
+QWENGINE_LOOP_DIR=/path/to/loop-adapter QWENGINE_LOOP_DEPTH=3 qwengine restart
 
 # Benchmarks
 ./build/apps/qwengine-bench \
@@ -243,7 +216,7 @@ File I/O uses Win32 (`ReadFile` positional reads, `CreateFileMapping` for the PL
 
 - **Base Model:** [Qwen](https://huggingface.co/Qwen) (`Qwen/Qwen4-35B-A3B`)
 - **NVFP4 Quantization:** [Integral Inference](https://huggingface.co/Integral-Inference) (`Integral-Inference/Qwen4-35B-A3B-NVFP4`)
-- **Loop Bridge Format & Phase-A Adapter:** Jason Titus ([`sliderforthewin/Looped-Qwen4-35B-A3B`](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B), MIT License)
-- **qwengine 2.0 Community Contributors:** [@monsterlag](https://github.com/monsterlag) (PR #4 — 2-term NVFP4 MoE, TC GDN & QSA prefill), [@saddestmartian](https://github.com/saddestmartian) (PR #12 — INT8 A8W8 dense GEMMs; PRs #8, #9, #11, #15), [@SSHdotCodes](https://github.com/SSHdotCodes) (PR #17 — deferred GDN fold), [@challi1337](https://github.com/challi1337) (PR #20)
+- **Loop Bridge Format & Adapter:** Jason Titus ([`sliderforthewin/Looped-Qwen4-35B-A3B`](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B), MIT)
+- **Community Contributors:** [@SSHdotCodes](https://github.com/SSHdotCodes) (PR #1 Vision, PR #17 GDN), [@patp](https://github.com/patp) (PR #2 DGX Spark), [@monsterlag](https://github.com/monsterlag) (PR #4 Prefill), [@saddestmartian](https://github.com/saddestmartian) (PRs #8, #9, #10 DMTP, #11, #12, #15), [@challi1337](https://github.com/challi1337) (PR #20), [@vrijsinghani](https://github.com/vrijsinghani) (PR #22 Tool-call recovery)
 
 Released under the [Apache License 2.0](LICENSE). See [NOTICE](NOTICE) for third-party attributions.
